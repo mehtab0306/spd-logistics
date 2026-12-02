@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { cn } from "@/lib/utils";
 import { ADMIN_NAV_SECTIONS } from "@/lib/constants";
+import { getRoutePermission, hasPermission } from "@/lib/permissions";
 import { Button } from "@/components/ui/button";
 import { supabase, isSupabaseConfigured } from "@/lib/supabase";
 import {
@@ -23,6 +24,7 @@ import {
   Bell,
   Bot,
   FileSpreadsheet,
+  Receipt,
   Shield,
   Settings,
   ClipboardList,
@@ -56,6 +58,7 @@ const iconMap: Record<string, React.ElementType> = {
   Bell,
   Bot,
   FileSpreadsheet,
+  Receipt,
   Shield,
   Settings,
   ClipboardList,
@@ -69,6 +72,7 @@ const iconMap: Record<string, React.ElementType> = {
 const itemColorMap: Record<string, string> = {
   "/admin": "text-blue-500 group-hover:text-blue-600",
   "/admin/cash-books": "text-emerald-500 group-hover:text-emerald-600",
+  "/admin/invoices": "text-blue-600 group-hover:text-blue-700",
   "/admin/receivables": "text-cyan-500 group-hover:text-cyan-600",
   "/admin/payables": "text-rose-500 group-hover:text-rose-600",
   "/admin/payments": "text-violet-500 group-hover:text-violet-600",
@@ -80,6 +84,7 @@ const itemColorMap: Record<string, string> = {
   "/admin/arrivals": "text-orange-500 group-hover:text-orange-600",
   "/admin/delivery": "text-emerald-600 group-hover:text-emerald-700",
   "/admin/vehicles": "text-blue-500 group-hover:text-blue-600",
+  "/admin/market-vehicles": "text-cyan-600 group-hover:text-cyan-700",
   "/admin/drivers": "text-teal-600 group-hover:text-teal-700",
   "/admin/customers": "text-purple-500 group-hover:text-purple-600",
   "/admin/brokers": "text-amber-600 group-hover:text-amber-700",
@@ -137,33 +142,6 @@ export function Sidebar({ mobileOpen, setMobileOpen }: SidebarProps) {
     fetchAvatar();
 
     const fetchUser = async () => {
-      if (isSupabaseConfigured) {
-        try {
-          const { data: settingEmail } = await supabase
-            .from("system_settings")
-            .select("value")
-            .eq("key", "admin_email")
-            .maybeSingle();
-
-          const { data: sbAdmin } = await supabase
-            .from("admin_users")
-            .select("email, full_name, name, role")
-            .limit(1)
-            .maybeSingle();
-
-          if (sbAdmin || settingEmail) {
-            const activeEmail = settingEmail?.value || sbAdmin?.email || "spd@gmail.com";
-            const activeName = sbAdmin?.full_name || sbAdmin?.name || "System Admin";
-            setCurrentUser((prev: any) => ({
-              ...(prev || {}),
-              name: activeName,
-              email: activeEmail,
-              role: sbAdmin?.role || "SUPER_ADMIN",
-            }));
-          }
-        } catch {}
-      }
-
       try {
         const storedUser = localStorage.getItem("spd_user");
         if (storedUser) {
@@ -173,13 +151,16 @@ export function Sidebar({ mobileOpen, setMobileOpen }: SidebarProps) {
       } catch {}
 
       try {
-        const res = await fetch("/api/admin/profile");
+        const res = await fetch("/api/auth/me", { cache: "no-store" });
         const data = await res.json();
         if (data.success && data.data) {
           setCurrentUser((prev: any) => ({ ...(prev || {}), ...data.data }));
+          try {
+            localStorage.setItem("spd_user", JSON.stringify(data.data));
+          } catch {}
         }
       } catch {
-        // Ignore fallback
+        // Ignore offline fallback
       }
     };
 
@@ -298,42 +279,52 @@ export function Sidebar({ mobileOpen, setMobileOpen }: SidebarProps) {
         </div>
 
         <div className="flex-1 overflow-y-auto py-4 px-3 space-y-4 scrollbar-hide">
-          {ADMIN_NAV_SECTIONS.map((section, sIdx) => (
-            <div key={section.title || sIdx} className="space-y-1">
-              {!collapsed && (
-                <div className="px-3 py-1 text-[10px] font-black tracking-wider uppercase text-slate-400 dark:text-slate-500">
-                  {section.title}
-                </div>
-              )}
-              {collapsed && sIdx > 0 && (
-                <div className="my-2 border-t border-slate-200 dark:border-slate-800" />
-              )}
-              {section.items.map((item) => {
-                const Icon = iconMap[item.icon] || Package;
-                const isActive = pathname === item.href || (item.href !== "/admin" && pathname.startsWith(item.href + "/"));
-                const iconColor = isActive ? "text-spd-red" : (itemColorMap[item.href] || "text-slate-500");
+          {ADMIN_NAV_SECTIONS.map((section, sIdx) => {
+            const visibleItems = section.items.filter((item) => {
+              const reqPerm = getRoutePermission(item.href);
+              if (!reqPerm) return true;
+              if (!currentUser) return true;
+              return hasPermission(currentUser, reqPerm);
+            });
+            if (visibleItems.length === 0) return null;
 
-                return (
-                  <Link
-                    key={item.href}
-                    href={item.href}
-                    className={cn(
-                      "flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-all duration-200 group",
-                      isActive
-                        ? "bg-accent text-accent-foreground font-semibold"
-                        : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-                      collapsed && "justify-center px-0"
-                    )}
-                    title={collapsed ? item.title : undefined}
-                    onClick={() => setMobileOpen?.(false)}
-                  >
-                    <Icon className={cn("h-5 w-5 flex-shrink-0 transition-colors", iconColor)} />
-                    {!collapsed && <span>{item.title}</span>}
-                  </Link>
-                );
-              })}
-            </div>
-          ))}
+            return (
+              <div key={section.title || sIdx} className="space-y-1">
+                {!collapsed && (
+                  <div className="px-3 py-1 text-[10px] font-black tracking-wider uppercase text-slate-400 dark:text-slate-500">
+                    {section.title}
+                  </div>
+                )}
+                {collapsed && sIdx > 0 && (
+                  <div className="my-2 border-t border-slate-200 dark:border-slate-800" />
+                )}
+                {visibleItems.map((item) => {
+                  const Icon = iconMap[item.icon] || Package;
+                  const isActive = pathname === item.href || (item.href !== "/admin" && pathname.startsWith(item.href + "/"));
+                  const iconColor = isActive ? "text-spd-red" : (itemColorMap[item.href] || "text-slate-500");
+
+                  return (
+                    <Link
+                      key={item.href}
+                      href={item.href}
+                      className={cn(
+                        "flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-all duration-200 group",
+                        isActive
+                          ? "bg-accent text-accent-foreground font-semibold"
+                          : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+                        collapsed && "justify-center px-0"
+                      )}
+                      title={collapsed ? item.title : undefined}
+                      onClick={() => setMobileOpen?.(false)}
+                    >
+                      <Icon className={cn("h-5 w-5 flex-shrink-0 transition-colors", iconColor)} />
+                      {!collapsed && <span>{item.title}</span>}
+                    </Link>
+                  );
+                })}
+              </div>
+            );
+          })}
         </div>
 
         <div className="border-t p-3">

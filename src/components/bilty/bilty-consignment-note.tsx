@@ -182,12 +182,14 @@ export function BiltyConsignmentNote({
               )}
             </div>
             <p className="font-bold text-xs text-black leading-snug">{bilty.senderName || "Sender"}</p>
-            <p className="text-[10px] font-mono mt-0.5 text-slate-800">
-              <span className="text-slate-500">Ph:</span> {bilty.senderPhone || "0300-0000000"}
-            </p>
             <p className="text-[9.5px] text-slate-600 mt-0.5 leading-tight">
               {bilty.senderAddress || `${bilty.origin || "Lahore"}, Pakistan`}
             </p>
+            {Array.isArray(bilty.loadingPoints) && bilty.loadingPoints.length > 0 && (
+              <p className="text-[9px] text-slate-700 mt-1 font-medium bg-slate-50 p-1 rounded border border-slate-200">
+                <span className="font-bold text-black">Loading Points:</span> {bilty.loadingPoints.join(" • ")}
+              </p>
+            )}
           </div>
 
           {/* Consignee / Receiver (5 cols) */}
@@ -199,15 +201,17 @@ export function BiltyConsignmentNote({
               )}
             </div>
             <p className="font-bold text-xs text-black leading-snug">{bilty.receiverName || "Receiver"}</p>
-            <p className="text-[10px] font-mono mt-0.5 text-slate-800">
-              <span className="text-slate-500">Ph:</span> {bilty.receiverPhone || "0300-0000000"}
-            </p>
             <p className="text-[9.5px] text-slate-600 mt-0.5 leading-tight">
               {bilty.receiverAddress || `${bilty.destination || "Karachi"}, Pakistan`}
             </p>
             {bilty.deliveryAddress && bilty.deliveryAddress !== bilty.receiverAddress && (
               <p className="text-[9px] text-slate-700 mt-1 font-medium bg-slate-50 p-1 rounded border border-slate-200">
                 <span className="font-bold text-black">Factory / Site Drop:</span> {bilty.deliveryAddress}
+              </p>
+            )}
+            {Array.isArray(bilty.unloadingPoints) && bilty.unloadingPoints.length > 0 && (
+              <p className="text-[9px] text-slate-700 mt-1 font-medium bg-slate-50 p-1 rounded border border-slate-200">
+                <span className="font-bold text-black">Unloading Points:</span> {bilty.unloadingPoints.join(" • ")}
               </p>
             )}
           </div>

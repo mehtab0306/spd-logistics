@@ -204,16 +204,29 @@ export function PrintableChallan({ challan, onClose, isFullPage = false }: Print
                 <span className="text-[8px] text-slate-600 block mt-0.5">Hub: {challan.warehouse || origin}</span>
               </div>
               <div className="border-r border-slate-300 pr-2">
-                <span className="text-[8px] uppercase font-bold text-slate-500 block">Trip Route</span>
+                <span className="text-[8px] uppercase font-bold text-slate-500 block">Trip Route &amp; Stops</span>
                 <span className="font-black text-black text-[10.5px] block uppercase">
                   {origin} ➔ {destination}
                 </span>
+                {Array.isArray(challan.bookingStops) && challan.bookingStops.filter(Boolean).length > 0 && (
+                  <span className="text-[8px] text-slate-700 block">
+                    Loading: {challan.bookingStops.filter(Boolean).join(", ")}
+                  </span>
+                )}
+                {Array.isArray(challan.deliveryStops) && challan.deliveryStops.filter(Boolean).length > 0 && (
+                  <span className="text-[8px] text-slate-700 block">
+                    Stops: {challan.deliveryStops.filter(Boolean).join(", ")}
+                  </span>
+                )}
               </div>
               <div className="border-r border-slate-300 pr-2">
                 <span className="text-[8px] uppercase font-bold text-slate-500 block">Vehicle No</span>
                 <span className="font-mono font-black text-black text-[10.5px] block">{truckNo}</span>
                 {challan.brokerName && (
                   <span className="text-[8px] font-bold text-blue-800 block truncate">Broker: {challan.brokerName}</span>
+                )}
+                {challan.truckOwnerPhone && (
+                  <span className="text-[8px] text-slate-600 font-mono block truncate">Owner: {challan.truckOwnerPhone}</span>
                 )}
               </div>
               <div>
@@ -224,7 +237,7 @@ export function PrintableChallan({ challan, onClose, isFullPage = false }: Print
             </div>
           </div>
 
-          {/* Cargo Manifest Table (Exact 9 Columns: [S.NO | BILTY # | DATE | SENDER | RECEIVER | GOODS / PACKAGES | WEIGHT | FREIGHT TYPE | TO PAY / ADVANCE]) */}
+          {/* Cargo Manifest Table (Exact 9 Columns: [S.NO | BILTY # | DATE | SENDER | RECEIVER | GOODS / PACKAGES | WEIGHT & CBM | FREIGHT TYPE | TO PAY / ADVANCE]) */}
           <div className="w-full overflow-hidden">
             <table
               className="w-full text-left text-[9px] border-collapse border border-black table-fixed"
@@ -232,13 +245,13 @@ export function PrintableChallan({ challan, onClose, isFullPage = false }: Print
             >
               <colgroup>
                 <col style={{ width: "4%" }} />
-                <col style={{ width: "11%" }} />
+                <col style={{ width: "10%" }} />
                 <col style={{ width: "10%" }} />
                 <col style={{ width: "16%" }} />
                 <col style={{ width: "16%" }} />
-                <col style={{ width: "16%" }} />
-                <col style={{ width: "8%" }} />
+                <col style={{ width: "17%" }} />
                 <col style={{ width: "9%" }} />
+                <col style={{ width: "8%" }} />
                 <col style={{ width: "10%" }} />
               </colgroup>
               <thead>
@@ -249,7 +262,7 @@ export function PrintableChallan({ challan, onClose, isFullPage = false }: Print
                   <th className="p-1 border border-black">SENDER</th>
                   <th className="p-1 border border-black">RECEIVER</th>
                   <th className="p-1 border border-black">GOODS / PACKAGES</th>
-                  <th className="p-1 border border-black">WEIGHT</th>
+                  <th className="p-1 border border-black">WEIGHT / CBM</th>
                   <th className="p-1 border border-black">FREIGHT TYPE</th>
                   <th className="p-1 border border-black text-right">
                     {hideFreight ? "STATUS" : "TO PAY / ADVANCE"}
@@ -263,13 +276,14 @@ export function PrintableChallan({ challan, onClose, isFullPage = false }: Print
                   const isReceiverBilled = b.billTo === "Receiver" || b.billTo === "Consignee" || (!b.billTo && (b.freightAsPer === "To Pay" || b.paymentMode === "To Pay" || b.paymentMode === "TO-PAY"));
                   const isSenderBilled = b.billTo === "Sender" || b.billTo === "Consignor" || (!b.billTo && !isReceiverBilled);
 
-                  const bookedCargo = (Array.isArray(b.items) && b.items.length > 0
-                    ? b.items.map((i: any) => [i.detail, i.bagSpec || i.cartonSpec || i.containerSpec || i.drumSpec || i.bundleDescription].filter(Boolean).join(" - ")).filter(Boolean).join(" • ")
-                    : "") || b.packageDetails || b.itemDescription || b.description || "Commercial Cargo";
+                  const bookedCargo = b.cargoSummary || (Array.isArray(b.items) && b.items.length > 0
+                    ? b.items.map((i: any) => [i.detail || i.description, i.bagSpec || i.cartonSpec || i.containerSpec || i.drumSpec || i.bundleDescription].filter(Boolean).join(" - ")).filter(Boolean).join(" • ")
+                    : "") || b.packageDetails || b.itemDescription || b.description || "General Cargo";
 
                   const bookedWeight = (b.weight !== null && b.weight !== undefined && Number(b.weight) > 0)
                     ? `${b.weight} kg`
                     : (b.items && b.items[0]?.weight ? `${b.items[0].weight} kg` : "—");
+                  const bookedCbm = Number(b.cbm || 0) > 0 ? `${b.cbm} CBM` : "";
 
                   const bookedQuantity = b.quantity || b.packagesCount || (b.items && b.items[0]?.quantity) || 1;
 
@@ -291,7 +305,6 @@ export function PrintableChallan({ challan, onClose, isFullPage = false }: Print
                             </span>
                           )}
                         </div>
-                        {b.senderPhone && <span className="text-[7.5px] text-slate-500 font-mono block truncate">{b.senderPhone}</span>}
                       </td>
                       <td className="p-1 border border-black truncate">
                         <div className="flex items-center gap-1">
@@ -302,16 +315,15 @@ export function PrintableChallan({ challan, onClose, isFullPage = false }: Print
                             </span>
                           )}
                         </div>
-                        {b.receiverPhone && <span className="text-[7.5px] text-slate-500 font-mono block truncate">{b.receiverPhone}</span>}
                       </td>
                       <td className="p-1 border border-black truncate" title={bookedCargo}>
                         <span className="font-bold text-black">{bookedQuantity} Pkgs</span> - {bookedCargo}
                       </td>
                       <td className="p-1 border border-black text-center font-mono whitespace-nowrap truncate">
-                        {bookedWeight}
+                        {bookedWeight}{bookedCbm ? ` • ${bookedCbm}` : ""}
                       </td>
                       <td className="p-1 border border-black text-center font-bold uppercase text-[8.5px] truncate">
-                        {b.freightAsPer || b.amountType || b.paymentStatus || "To Pay"}
+                        {b.freightAsPer || b.amountType || b.paymentStatus || b.paymentType || "To Pay"}
                       </td>
                       <td className="p-1 border border-black text-right font-black font-mono text-black truncate">
                         {hideFreight ? (
@@ -340,7 +352,7 @@ export function PrintableChallan({ challan, onClose, isFullPage = false }: Print
                     {totalPackages} Pkgs
                   </td>
                   <td className="p-1 text-center font-mono font-bold">
-                    {totalWeight} kg
+                    {totalWeight} kg{Number(challan.totalCbm || 0) > 0 ? ` • ${challan.totalCbm} CBM` : ""}
                   </td>
                   <td className="p-1 text-center font-bold uppercase text-slate-700">
                     Net Due

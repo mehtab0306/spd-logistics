@@ -6,14 +6,16 @@ import { Sidebar } from "@/components/layout/sidebar";
 import { AdminNavbar } from "@/components/layout/admin-navbar";
 import { DatabaseAlertBanner } from "@/components/admin/database-alert-banner";
 import { AiCopilotWidget } from "@/components/ai/ai-copilot-widget";
+import { ADMIN_EMPLOYEE_ROLES, getRoutePermission, hasPermission } from "@/lib/permissions";
 import { TruckLoader } from "@/components/ui/truck-loader";
-import { Loader2, ShieldCheck } from "lucide-react";
+import { Loader2, ShieldCheck, Lock } from "lucide-react";
 
-const ADMIN_ROLES = ["SUPER_ADMIN", "ADMIN", "STAFF"];
+const ADMIN_ROLES: readonly string[] = ADMIN_EMPLOYEE_ROLES;
 
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [isAuthorized, setIsAuthorized] = useState(false);
+  const [permissionDenied, setPermissionDenied] = useState(false);
   const [isNavigating, setIsNavigating] = useState(false);
   const transitionStartRef = React.useRef<number>(0);
   const router = useRouter();
@@ -22,32 +24,15 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
   useEffect(() => {
     let isMounted = true;
 
-    const verifyAdminAuth = () => {
+    const verifyAdminAuth = async () => {
       try {
-        // 1. Check cookies for spd-auth-token
-        const cookies = typeof document !== "undefined" ? document.cookie.split(";").map((c) => c.trim()) : [];
-        const authCookie = cookies.find((c) => c.startsWith("spd-auth-token="));
-        const tokenValue = authCookie ? authCookie.split("=")[1] : null;
-        const hasValidCookie = Boolean(
-          tokenValue &&
-          tokenValue !== "" &&
-          tokenValue !== "null" &&
-          tokenValue !== "undefined"
-        );
-
-        // 2. Check localStorage for admin session
         let parsedUser: any = null;
         try {
           const rawUser = localStorage.getItem("spd_user") || localStorage.getItem("spd_admin_auth");
-          if (rawUser) {
-            parsedUser = JSON.parse(rawUser);
-          }
+          if (rawUser) parsedUser = JSON.parse(rawUser);
         } catch {}
 
-        // 3. Check sessionStorage
-        const sessionToken = typeof sessionStorage !== "undefined" ? sessionStorage.getItem("spd_auth_token") : null;
-
-        // If a user profile exists with non-admin role (e.g. CUSTOMER or DRIVER), immediately reject
+        // If user profile explicitly has non-admin role (e.g., CUSTOMER or DRIVER), reject immediately
         if (parsedUser && parsedUser.role && !ADMIN_ROLES.includes(parsedUser.role)) {
           if (isMounted) setIsAuthorized(false);
           const redirectTarget = pathname ? `?redirect=${encodeURIComponent(pathname)}` : "";
@@ -55,38 +40,56 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
           return;
         }
 
-        // Check if admin credentials exist
-        const hasAdminRole = parsedUser ? (!parsedUser.role || ADMIN_ROLES.includes(parsedUser.role)) : false;
-        const isAuthenticated = (hasValidCookie || Boolean(sessionToken)) && (hasAdminRole || !parsedUser);
+        // Optimistically authorize if localStorage has valid admin profile while background-verifying cookie
+        const hasLocalAdmin = Boolean(parsedUser && (!parsedUser.role || ADMIN_ROLES.includes(parsedUser.role)));
+        if (hasLocalAdmin && isMounted) {
+          setIsAuthorized(true);
+          const reqPerm = getRoutePermission(pathname || "/admin");
+          setPermissionDenied(Boolean(reqPerm && !hasPermission(parsedUser, reqPerm)));
+        }
 
-        // Also accept if valid admin cookie exists directly (e.g. hard-coded admin session or verified JWT)
-        if (isAuthenticated || hasValidCookie) {
-          if (isMounted) setIsAuthorized(true);
-
-          // Background session healthcheck against API to catch server-side token expiry
-          fetch("/api/auth/me")
-            .then((res) => {
-              if (res.status === 401 || res.status === 403) {
-                try {
-                  localStorage.removeItem("spd_user");
-                  localStorage.removeItem("spd_admin_auth");
-                  document.cookie = "spd-auth-token=; path=/; max-age=0";
-                } catch {}
-                const redirectTarget = pathname ? `?redirect=${encodeURIComponent(pathname)}` : "";
-                window.location.replace(`/admin-login${redirectTarget}`);
-              }
-            })
-            .catch(() => {
-              // Network offline / fallback allows offline admin usage
-            });
+        // Authoritative check against /api/auth/me (reads httpOnly spd-auth-token cookie even in new tabs!)
+        const res = await fetch("/api/auth/me", { cache: "no-store" });
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403 || !hasLocalAdmin) {
+            try {
+              localStorage.removeItem("spd_user");
+              localStorage.removeItem("spd_admin_auth");
+            } catch {}
+            if (isMounted) setIsAuthorized(false);
+            const redirectTarget = pathname ? `?redirect=${encodeURIComponent(pathname)}` : "";
+            window.location.replace(`/admin-login${redirectTarget}`);
+          }
           return;
         }
 
-        // Not authenticated — immediately redirect to login without flashing admin UI
-        if (isMounted) setIsAuthorized(false);
-        const redirectTarget = pathname ? `?redirect=${encodeURIComponent(pathname)}` : "";
-        window.location.replace(`/admin-login${redirectTarget}`);
+        const meJson = await res.json().catch(() => ({}));
+        const meUser = meJson?.data;
+        if (!meJson?.success || !meUser || !ADMIN_ROLES.includes(meUser.role)) {
+          if (isMounted) setIsAuthorized(false);
+          const redirectTarget = pathname ? `?redirect=${encodeURIComponent(pathname)}` : "";
+          window.location.replace(`/admin-login${redirectTarget}`);
+          return;
+        }
+
+        try {
+          localStorage.setItem("spd_user", JSON.stringify(meUser));
+        } catch {}
+
+        if (isMounted) {
+          setIsAuthorized(true);
+          const reqPerm = getRoutePermission(pathname || "/admin");
+          setPermissionDenied(Boolean(reqPerm && !hasPermission(meUser, reqPerm)));
+        }
       } catch {
+        // Only redirect if we didn't even have local state
+        try {
+          const rawUser = localStorage.getItem("spd_user");
+          if (rawUser) {
+            if (isMounted) setIsAuthorized(true);
+            return;
+          }
+        } catch {}
         if (isMounted) setIsAuthorized(false);
         window.location.replace("/admin-login");
       }
@@ -181,7 +184,28 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
         <AdminNavbar onMenuClick={() => setMobileOpen(true)} />
         <DatabaseAlertBanner />
         <main className="flex-1 overflow-y-auto p-3 sm:p-5 md:p-6 lg:p-8 min-w-0">
-          {children}
+          {permissionDenied ? (
+            <div className="max-w-lg mx-auto mt-16 p-8 rounded-2xl border border-amber-200 dark:border-amber-900/50 bg-white dark:bg-slate-900 shadow-lg text-center space-y-4">
+              <div className="w-12 h-12 mx-auto rounded-2xl bg-amber-100 dark:bg-amber-950/60 flex items-center justify-center text-amber-600">
+                <Lock className="w-6 h-6" />
+              </div>
+              <h2 className="text-xl font-black text-slate-900 dark:text-white">
+                Module Access Restricted
+              </h2>
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                Your employee account does not currently have rights to access this section. Please contact your Administrator if you need permission.
+              </p>
+              <button
+                type="button"
+                onClick={() => router.push("/admin")}
+                className="inline-flex items-center justify-center px-5 py-2.5 rounded-xl bg-spd-red hover:bg-spd-redHover text-white font-bold text-xs shadow-md"
+              >
+                Return to Dashboard
+              </button>
+            </div>
+          ) : (
+            children
+          )}
         </main>
       </div>
       <AiCopilotWidget />

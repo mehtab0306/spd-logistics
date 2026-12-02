@@ -193,7 +193,7 @@ export interface NavSection {
   items: NavItem[];
 }
 
-// Admin Sidebar Navigation (Organized according to PDF requirements into 7 business groups)
+// Admin Sidebar Navigation (Organized according to PDF requirements into business groups)
 export const ADMIN_NAV_SECTIONS: NavSection[] = [
   {
     title: 'OPERATIONS',
@@ -205,6 +205,7 @@ export const ADMIN_NAV_SECTIONS: NavSection[] = [
     title: 'ACCOUNTING & CASH',
     items: [
       { title: 'Cash Books & Day Ledgers', href: '/admin/cash-books', icon: 'Wallet' },
+      { title: 'Invoices & Billing', href: '/admin/invoices', icon: 'Receipt' },
       { title: 'Receivables', href: '/admin/receivables', icon: 'ArrowDownLeft' },
       { title: 'Payables', href: '/admin/payables', icon: 'ArrowUpRight' },
       { title: 'Payments', href: '/admin/payments', icon: 'CreditCard' },
@@ -231,6 +232,7 @@ export const ADMIN_NAV_SECTIONS: NavSection[] = [
     title: 'FLEET & MASTER',
     items: [
       { title: 'Vehicles', href: '/admin/vehicles', icon: 'Truck' },
+      { title: 'Market Vehicles', href: '/admin/market-vehicles', icon: 'Truck' },
       { title: 'Drivers & Staff', href: '/admin/drivers', icon: 'UserCog' },
       { title: 'Customers', href: '/admin/customers', icon: 'Users' },
       { title: 'Brokers', href: '/admin/brokers', icon: 'Handshake' },
@@ -250,7 +252,7 @@ export const ADMIN_NAV_SECTIONS: NavSection[] = [
       { title: 'Settings', href: '/admin/settings', icon: 'Settings' },
       { title: 'Reports', href: '/admin/reports', icon: 'BarChart3' },
       { title: 'Notifications', href: '/admin/notifications', icon: 'Bell' },
-      { title: 'Users', href: '/admin/users', icon: 'Shield' },
+      { title: 'Users & Rights', href: '/admin/users', icon: 'Shield' },
     ],
   },
 ];

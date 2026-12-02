@@ -1,8 +1,9 @@
 "use client";
 
 import React, { useState } from "react";
-import { formatCurrency, formatDate } from "@/lib/utils";
-import { CheckCircle2, Printer, X, Camera, Upload, ExternalLink, FileCheck } from "lucide-react";
+import { formatDate } from "@/lib/utils";
+import { compressImageFile } from "@/lib/accounting-math";
+import { CheckCircle2, Printer, X, Camera, Upload, FileCheck } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -27,17 +28,15 @@ export function PodModal({ item, onClose, onSavePod }: PodModalProps) {
 
   if (!item) return null;
 
-  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === "string") {
-        setPodPhoto(reader.result);
+    try {
+      const compressed = await compressImageFile(file, 1024, 0.72);
+      if (compressed) {
+        setPodPhoto(compressed);
       }
-    };
-    reader.readAsDataURL(file);
+    } catch {}
   };
 
   const handleSave = () => {
@@ -68,7 +67,7 @@ export function PodModal({ item, onClose, onSavePod }: PodModalProps) {
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-      <div className="bg-white text-black max-w-2xl w-full rounded-2xl shadow-2xl p-6 space-y-4 my-8 print:p-0 print:m-0 print:shadow-none print:w-full print:max-w-none">
+      <div className="bg-white text-black max-w-2xl max-h-[90vh] overflow-y-auto w-full rounded-2xl shadow-2xl p-6 space-y-4 my-4 print:p-0 print:m-0 print:shadow-none print:w-full print:max-w-none print:max-h-none">
         {/* On-screen Header */}
         <div className="flex items-center justify-between border-b pb-3 print:hidden">
           <div className="flex items-center gap-2">
@@ -128,8 +127,8 @@ export function PodModal({ item, onClose, onSavePod }: PodModalProps) {
             <div>
               <p><span className="text-slate-500 font-bold">Packages Count:</span> <span className="font-bold text-black">{item.quantity || 1} Pkgs</span></p>
               <p><span className="text-slate-500 font-bold">Gross Weight:</span> <span className="font-bold text-black">{item.weight || 0} KG</span></p>
-              <p><span className="text-slate-500 font-bold">Cargo Detail:</span> <span className="text-black">{item.packageDetails || "Merchandise Goods"}</span></p>
-              <p><span className="text-slate-500 font-bold">Total Freight:</span> <span className="font-mono font-bold text-black">{formatCurrency(item.totalAmount || item.freight || 0)}</span></p>
+              <p><span className="text-slate-500 font-bold">Cargo Detail:</span> <span className="text-black">{item.packageDetails || "General Cargo"}</span></p>
+              <p><span className="text-slate-500 font-bold">Consignee:</span> <span className="font-semibold text-black">{item.receiverName || "Receiver"}</span></p>
             </div>
           </div>
 

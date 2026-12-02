@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { jwtVerify } from 'jose';
+import { ADMIN_EMPLOYEE_ROLES, getRoutePermission, resolveEffectivePermissions } from '@/lib/permissions';
 
 const JWT_SECRET = new TextEncoder().encode(
   process.env.JWT_SECRET || 'spd-logistics-default-secret'
@@ -24,7 +25,7 @@ const driverRoutes = ['/driver'];
 const publicExclusions = ['/admin-login', '/customer-login', '/driver-login', '/login'];
 
 // Admin-level roles
-const adminRoles = ['SUPER_ADMIN', 'ADMIN', 'STAFF'];
+const adminRoles: readonly string[] = ADMIN_EMPLOYEE_ROLES;
 
 // Helper to strictly match exact route or any subpath
 function isRouteMatch(routes: string[], path: string): boolean {
@@ -118,6 +119,22 @@ export async function middleware(request: NextRequest) {
   const isAdminRoute = isRouteMatch(adminRoutes, pathname);
   if (isAdminRoute && !adminRoles.includes(userRole)) {
     return createRedirectResponse('/admin-login', false);
+  }
+
+  // Enforce granular module permissions for staff sub-roles (never lock out Super Admin)
+  if (isAdminRoute && userRole !== 'SUPER_ADMIN') {
+    const requiredPermission = getRoutePermission(pathname);
+    if (requiredPermission) {
+      const tokenPerms = Array.isArray(verifiedPayload.permissions)
+        ? (verifiedPayload.permissions as string[])
+        : undefined;
+      const effective = resolveEffectivePermissions(userRole, tokenPerms);
+      if (!effective.has(requiredPermission)) {
+        const deniedUrl = new URL('/admin', request.url);
+        deniedUrl.searchParams.set('denied', requiredPermission);
+        return NextResponse.redirect(deniedUrl);
+      }
+    }
   }
 
   // Check customer route access

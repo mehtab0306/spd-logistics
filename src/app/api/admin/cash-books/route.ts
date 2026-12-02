@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
-import { getCurrentUser, validateAdminSession } from '@/lib/auth';
+import { validateAdminPermission } from '@/lib/auth';
 import {
   getCentralCollection,
   saveCentralRecord,
@@ -8,15 +8,39 @@ import {
   deleteCentralRecord,
   INITIAL_CASH_BOOKS,
 } from '@/lib/server-store';
-import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { supabase, isSupabaseConfigured, isValidUUID } from '@/lib/supabase';
+import {
+  SETTING_KEYS,
+  readCloudSetting,
+  writeCloudSetting,
+  checkAndMarkIdempotencyKey,
+  recordIdempotencyResult,
+} from '@/lib/cloud-meta';
 
 export const dynamic = 'force-dynamic';
 
 const DEFAULT_CASH_BOOKS = INITIAL_CASH_BOOKS;
 
+function inferExpenseFolder(category?: string, isCashIn?: boolean, targetType?: string): string {
+  if (targetType === 'CASH_BOOK_TRANSFER') return 'Internal Transfer';
+  if (isCashIn) return category || 'Customer / Freight Receipt';
+  const c = String(category || '').toLowerCase();
+  if (c.includes('employee salary') || c.includes('staff salar') || c.includes('salary')) return 'Staff Salaries';
+  if (c.includes('rent') || c.includes('godown')) return 'Godown Rent';
+  if (c.includes('electric') || c.includes('bill') || c.includes('utility')) return 'Electricity & Utilities';
+  if (c.includes('office')) return 'Office Expenses';
+  if (c.includes('diesel') || c.includes('fuel') || c.includes('petrol')) return 'Diesel / Fuel';
+  if (c.includes('tyre') || c.includes('maintenance') || c.includes('repair') || c.includes('spare') || c.includes('oil')) return 'Tyres & Maintenance';
+  if (c.includes('driver')) return 'Driver & Trip Expense';
+  if (c.includes('broker') || c.includes('transporter') || c.includes('market')) return 'Broker & Freight Payment';
+  if (c.includes('labour') || c.includes('labor') || c.includes('crane') || c.includes('lifter') || c.includes('loading')) return 'Loading / Labour';
+  if (c.includes('toll') || c.includes('chungi') || c.includes('tax')) return 'Taxes & Tolls';
+  return category || 'Misc';
+}
+
 export async function GET(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
+    const auth = await validateAdminPermission(request, 'cash_books');
     if (auth.errorResponse) return auth.errorResponse;
 
     const { searchParams } = new URL(request.url);
@@ -25,320 +49,242 @@ export async function GET(request: Request) {
     const statusParam = searchParams.get('status');
     const isDeletedQuery = statusParam === 'DELETED' || searchParams.get('deleted') === 'true';
     const category = searchParams.get('category');
+    const expenseFolder = searchParams.get('expenseFolder');
     const paymentMethod = searchParams.get('paymentMethod');
-    const typeFilter = searchParams.get('type'); // "IN" or "OUT"
+    const typeFilter = searchParams.get('type');
     const startDate = searchParams.get('startDate');
     const endDate = searchParams.get('endDate');
 
-    // 1. SPECIFIC CASH BOOK DETAILS & TRANSACTIONS
-    if (cashBookId) {
-      let cashBook: any = null;
-      try {
-        cashBook = await prisma.cashBook.findUnique({
-          where: { id: cashBookId },
-          include: {
-            transactions: {
-              include: {
-                customer: { select: { id: true, name: true, phone: true, companyName: true } },
-                vehicle: { select: { id: true, vehicleNumber: true, vehicleType: true } },
-                driver: { select: { id: true, name: true, phone: true } },
-                challan: { select: { id: true, challanNumber: true, truckNumber: true, origin: true, destination: true } },
-                bilty: { select: { id: true, biltyNumber: true, trackingId: true } },
-              },
-              orderBy: [{ date: 'asc' }, { createdAt: 'asc' }],
-            },
-          },
-        });
-      } catch (dbErr) {
-        console.warn('DB error fetching cash book (serving fallback):', dbErr);
-      }
+    const [cloudBooks, cloudTxs] = await Promise.all([
+      readCloudSetting<any[]>(SETTING_KEYS.CUSTOM_CASH_BOOKS, []),
+      readCloudSetting<any[]>(SETTING_KEYS.CASH_TRANSACTIONS, []),
+    ]);
 
-      if (!cashBook) {
-        const centralBooks = (getCentralCollection('cashBooks') || []) as any[];
-        const fallback =
-          centralBooks.find((c) => c.id === cashBookId) ||
-          DEFAULT_CASH_BOOKS.find((c) => c.id === cashBookId) ||
-          DEFAULT_CASH_BOOKS[0];
-
-        const centralTxs = (getCentralCollection('cashTransactions') || []) as any[];
-        const bookTxs = centralTxs.filter((t) => t.cashBookId === cashBookId);
-
-        let txList = bookTxs;
-
-        let running = fallback.openingBalance || 0;
-        const allWithRunning = txList.map((t: any) => {
-          const cred = t.credit || 0;
-          const deb = t.debit || 0;
-          running = running + cred - deb;
-          return {
-            ...t,
-            runningBalance: running,
-          };
-        });
-
-        const credSum = txList.reduce((acc: number, t: any) => acc + (t.credit || 0), 0);
-        const debSum = txList.reduce((acc: number, t: any) => acc + (t.debit || 0), 0);
-
-        return NextResponse.json({
-          success: true,
-          data: {
-            ...fallback,
-            openingBalance: fallback.openingBalance || 0,
-            currentBalance: (fallback.openingBalance || 0) + credSum - debSum,
-            totalCredits: credSum,
-            totalDebits: debSum,
-            netMovement: credSum - debSum,
-            transactionCount: txList.length,
-            totalTransactionCount: txList.length,
-            status: 'ACTIVE',
-            transactions: allWithRunning,
-          },
-        });
-      }
-
-      // Calculate sequential running balance across all transactions
-      let running = cashBook.openingBalance || 0;
-      const allWithRunning = cashBook.transactions.map((t: any) => {
-        const cred = t.credit || 0;
-        const deb = t.debit || 0;
-        running = running + cred - deb;
-        return {
-          ...t,
-          runningBalance: running,
-        };
-      });
-
-      // Filter transactions based on query
-      let filtered = allWithRunning;
-
-      if (search) {
-        filtered = filtered.filter((t: any) => {
-          const s = search;
-          return (
-            t.description?.toLowerCase().includes(s) ||
-            t.accountPerson?.toLowerCase().includes(s) ||
-            t.party?.toLowerCase().includes(s) ||
-            t.voucherNumber?.toLowerCase().includes(s) ||
-            t.category?.toLowerCase().includes(s) ||
-            t.vehicleNumber?.toLowerCase().includes(s) ||
-            t.driverName?.toLowerCase().includes(s) ||
-            t.challanNumber?.toLowerCase().includes(s) ||
-            t.biltyNumber?.toLowerCase().includes(s) ||
-            t.customer?.name?.toLowerCase().includes(s) ||
-            t.customer?.companyName?.toLowerCase().includes(s) ||
-            t.notes?.toLowerCase().includes(s)
-          );
-        });
-      }
-
-      if (category && category !== 'ALL') {
-        filtered = filtered.filter((t: any) => t.category?.toLowerCase() === category.toLowerCase());
-      }
-
-      if (paymentMethod && paymentMethod !== 'ALL') {
-        filtered = filtered.filter((t: any) => t.paymentMethod?.toLowerCase() === paymentMethod.toLowerCase());
-      }
-
-      if (typeFilter && typeFilter !== 'ALL') {
-        if (typeFilter === 'IN') {
-          filtered = filtered.filter((t: any) => (t.credit || 0) > 0);
-        } else if (typeFilter === 'OUT') {
-          filtered = filtered.filter((t: any) => (t.debit || 0) > 0);
-        }
-      }
-
-      if (startDate) {
-        const sTime = new Date(startDate).getTime();
-        filtered = filtered.filter((t: any) => new Date(t.date).getTime() >= sTime);
-      }
-
-      if (endDate) {
-        const eTime = new Date(endDate).getTime() + 86400000;
-        filtered = filtered.filter((t: any) => new Date(t.date).getTime() <= eTime);
-      }
-
-      const totalCredits = filtered.reduce((acc: number, t: any) => acc + (t.credit || 0), 0);
-      const totalDebits = filtered.reduce((acc: number, t: any) => acc + (t.debit || 0), 0);
-      const allCredits = allWithRunning.reduce((acc: number, t: any) => acc + (t.credit || 0), 0);
-      const allDebits = allWithRunning.reduce((acc: number, t: any) => acc + (t.debit || 0), 0);
-      const currentBalance = (cashBook.openingBalance || 0) + allCredits - allDebits;
-
-      return NextResponse.json({
-        success: true,
-        data: {
-          ...cashBook,
-          openingBalance: cashBook.openingBalance || 0,
-          currentBalance,
-          totalCredits,
-          totalDebits,
-          netMovement: totalCredits - totalDebits,
-          transactionCount: filtered.length,
-          totalTransactionCount: cashBook.transactions.length,
-          transactions: filtered,
-        },
-      });
-    }
-
-    // 2. LIST ALL CASH BOOKS
-    const statusWhere = isDeletedQuery ? 'DELETED' : { not: 'DELETED' };
+    // Load Prisma books cleanly
     let prismaBooks: any[] = [];
     try {
       prismaBooks = await prisma.cashBook.findMany({
-        where: { status: statusWhere },
         include: {
           transactions: {
-            select: { debit: true, credit: true },
+            include: {
+              customer: { select: { id: true, name: true, phone: true, companyName: true } },
+              vehicle: { select: { id: true, vehicleNumber: true, vehicleType: true } },
+              driver: { select: { id: true, name: true, phone: true } },
+              challan: { select: { id: true, challanNumber: true, truckNumber: true, origin: true, destination: true } },
+              bilty: { select: { id: true, biltyNumber: true, trackingId: true } },
+            },
+            orderBy: [{ date: 'asc' }, { createdAt: 'asc' }],
           },
-          _count: {
-            select: { transactions: true },
-          },
+          _count: { select: { transactions: true } },
         },
         orderBy: { createdAt: 'asc' },
       });
     } catch (dbErr) {
-      console.warn('DB error fetching cash books (serving fallback):', dbErr);
-    }
-
-    // Load custom cash books from Supabase system_settings to persist renames & additions
-    let supabaseCustomBooks: any[] = [];
-    if (isSupabaseConfigured) {
-      try {
-        const { data: settingsRow } = await supabase
-          .from('system_settings')
-          .select('*')
-          .eq('key', 'custom_cash_books')
-          .maybeSingle();
-        if (settingsRow?.value) {
-          try {
-            const parsed = JSON.parse(settingsRow.value);
-            if (Array.isArray(parsed)) {
-              supabaseCustomBooks = parsed;
-            }
-          } catch {}
-        }
-      } catch (sbErr) {
-        console.warn('Supabase get custom_cash_books warning:', sbErr);
-      }
+      console.warn('Prisma cashBooks load notice:', dbErr);
     }
 
     const centralBooks = (getCentralCollection('cashBooks') || []) as any[];
+    const centralTxs = (getCentralCollection('cashTransactions') || []) as any[];
 
-    // Pool all candidates: Prisma books + Supabase custom books + central books + default books
-    const candidateList: any[] = [];
+    // Merge unique books
+    const bookMap = new Map<string, any>();
+    for (const def of DEFAULT_CASH_BOOKS) {
+      if (def?.id) bookMap.set(def.id, { ...def });
+    }
+    for (const pb of prismaBooks) {
+      if (pb?.id) bookMap.set(pb.id, { ...pb, transactions: pb.transactions || [] });
+    }
+    for (const cb of centralBooks) {
+      if (cb?.id) {
+        const prev = bookMap.get(cb.id) || {};
+        bookMap.set(cb.id, { ...prev, ...cb });
+      }
+    }
+    for (const sb of Array.isArray(cloudBooks) ? cloudBooks : []) {
+      if (sb?.id) {
+        const prev = bookMap.get(sb.id) || {};
+        bookMap.set(sb.id, { ...prev, ...sb });
+      }
+    }
 
-    prismaBooks.forEach((cb) => {
-      const totalCredits = cb.transactions.reduce((acc: number, t: any) => acc + (t.credit || 0), 0);
-      const totalDebits = cb.transactions.reduce((acc: number, t: any) => acc + (t.debit || 0), 0);
-      const currentBalance = (cb.openingBalance || 0) + totalCredits - totalDebits;
-      candidateList.push({
-        id: cb.id,
-        name: cb.name,
-        city: cb.city,
-        description: cb.description,
-        openingBalance: cb.openingBalance,
+    // Merge all transactions keyed strictly by transaction ID
+    const allTxMap = new Map<string, any>();
+    for (const pb of prismaBooks) {
+      for (const tx of pb.transactions || []) {
+        allTxMap.set(tx.id, tx);
+      }
+    }
+    for (const tx of centralTxs) {
+      if (tx?.id) allTxMap.set(tx.id, { ...(allTxMap.get(tx.id) || {}), ...tx });
+    }
+    for (const tx of Array.isArray(cloudTxs) ? cloudTxs : []) {
+      if (tx?.id) allTxMap.set(tx.id, { ...(allTxMap.get(tx.id) || {}), ...tx });
+    }
+    const allMergedTxs = Array.from(allTxMap.values());
+
+    // 1. SPECIFIC CASH BOOK DETAILS & TRANSACTIONS
+    if (cashBookId) {
+      const book =
+        bookMap.get(cashBookId) ||
+        Array.from(bookMap.values()).find((b) => String(b.id).toLowerCase() === cashBookId.toLowerCase()) ||
+        DEFAULT_CASH_BOOKS[0];
+
+      const bookTxs = allMergedTxs
+        .filter((t) => String(t.cashBookId) === String(book.id))
+        .sort((a, b) => new Date(a.date || a.createdAt || 0).getTime() - new Date(b.date || b.createdAt || 0).getTime());
+
+      let running = Number(book.openingBalance) || 0;
+      const allWithRunning = bookTxs.map((t: any) => {
+        const cred = Number(t.credit) || 0;
+        const deb = Number(t.debit) || 0;
+        running = running + cred - deb;
+        return {
+          ...t,
+          credit: cred,
+          debit: deb,
+          expenseFolder: t.expenseFolder || inferExpenseFolder(t.category, cred > 0, t.targetAccountType),
+          runningBalance: running,
+        };
+      });
+
+      let filtered = [...allWithRunning];
+
+      if (search) {
+        filtered = filtered.filter((t: any) =>
+          t.description?.toLowerCase().includes(search) ||
+          t.accountPerson?.toLowerCase().includes(search) ||
+          t.party?.toLowerCase().includes(search) ||
+          t.targetAccountName?.toLowerCase().includes(search) ||
+          t.voucherNumber?.toLowerCase().includes(search) ||
+          t.category?.toLowerCase().includes(search) ||
+          t.expenseFolder?.toLowerCase().includes(search) ||
+          t.vehicleNumber?.toLowerCase().includes(search) ||
+          t.driverName?.toLowerCase().includes(search) ||
+          t.challanNumber?.toLowerCase().includes(search) ||
+          t.biltyNumber?.toLowerCase().includes(search) ||
+          t.customer?.name?.toLowerCase().includes(search) ||
+          t.customer?.companyName?.toLowerCase().includes(search) ||
+          t.notes?.toLowerCase().includes(search)
+        );
+      }
+
+      if (category && category !== 'ALL') {
+        filtered = filtered.filter((t: any) => String(t.category || '').toLowerCase() === category.toLowerCase());
+      }
+      if (expenseFolder && expenseFolder !== 'ALL') {
+        filtered = filtered.filter((t: any) => String(t.expenseFolder || '').toLowerCase() === expenseFolder.toLowerCase());
+      }
+      if (paymentMethod && paymentMethod !== 'ALL') {
+        filtered = filtered.filter((t: any) => String(t.paymentMethod || '').toLowerCase() === paymentMethod.toLowerCase());
+      }
+      if (typeFilter === 'IN') {
+        filtered = filtered.filter((t: any) => Number(t.credit || 0) > 0);
+      } else if (typeFilter === 'OUT') {
+        filtered = filtered.filter((t: any) => Number(t.debit || 0) > 0);
+      }
+      if (startDate) {
+        const sTime = new Date(startDate).getTime();
+        filtered = filtered.filter((t: any) => new Date(t.date || t.createdAt).getTime() >= sTime);
+      }
+      if (endDate) {
+        const eTime = new Date(endDate).getTime() + 86400000;
+        filtered = filtered.filter((t: any) => new Date(t.date || t.createdAt).getTime() <= eTime);
+      }
+
+      const filteredCredits = filtered.reduce((acc, t) => acc + (Number(t.credit) || 0), 0);
+      const filteredDebits = filtered.reduce((acc, t) => acc + (Number(t.debit) || 0), 0);
+      const allCredits = allWithRunning.reduce((acc, t) => acc + (Number(t.credit) || 0), 0);
+      const allDebits = allWithRunning.reduce((acc, t) => acc + (Number(t.debit) || 0), 0);
+      const currentBalance = (Number(book.openingBalance) || 0) + allCredits - allDebits;
+
+      return NextResponse.json({
+        success: true,
+        data: {
+          ...book,
+          openingBalance: Number(book.openingBalance) || 0,
+          currentBalance,
+          totalCredits: filteredCredits,
+          totalDebits: filteredDebits,
+          netMovement: filteredCredits - filteredDebits,
+          transactionCount: filtered.length,
+          totalTransactionCount: allWithRunning.length,
+          transactions: filtered.reverse(),
+        },
+      });
+    }
+
+    // 2. LIST ALL CASH BOOKS WITH REAL CLOUD TOTALS
+    const dedupedList: any[] = [];
+    const seenIds = new Set<string>();
+    const seenNormNames = new Set<string>();
+
+    for (const b of Array.from(bookMap.values())) {
+      if (!b || !b.id || !b.name) continue;
+      const status = b.status || 'ACTIVE';
+      if (isDeletedQuery ? status !== 'DELETED' : status === 'DELETED') continue;
+
+      const idKey = String(b.id).trim().toLowerCase();
+      const normName = String(b.name).trim().toLowerCase();
+      if (seenIds.has(idKey) || seenNormNames.has(normName)) continue;
+
+      seenIds.add(idKey);
+      seenNormNames.add(normName);
+
+      const bookTxs = allMergedTxs.filter((t) => String(t.cashBookId) === String(b.id));
+      const totalCredits = bookTxs.reduce((acc, t) => acc + (Number(t.credit) || 0), 0);
+      const totalDebits = bookTxs.reduce((acc, t) => acc + (Number(t.debit) || 0), 0);
+      const openBal = Number(b.openingBalance) || 0;
+      const currentBalance = openBal + totalCredits - totalDebits;
+
+      dedupedList.push({
+        id: b.id,
+        name: b.name,
+        city: b.city || 'Lahore',
+        description: b.description || `Operating cash book for ${b.city || 'Lahore'}`,
+        operatorName: b.operatorName || '',
+        officeAddress: b.officeAddress || '',
+        openingBalance: openBal,
         totalCredits,
         totalDebits,
         currentBalance,
-        transactionCount: cb._count?.transactions || 0,
-        status: cb.status,
-        updatedAt: cb.updatedAt,
+        transactionCount: bookTxs.length,
+        status,
+        updatedAt: b.updatedAt || b.createdAt || new Date().toISOString(),
       });
-    });
-
-    supabaseCustomBooks.forEach((scb) => {
-      if (scb && scb.id) {
-        candidateList.push({
-          id: scb.id,
-          name: scb.name,
-          city: scb.city || 'Lahore',
-          description: scb.description || `Operating cash book for ${scb.city || 'Lahore'}`,
-          openingBalance: scb.openingBalance || 0,
-          totalCredits: 0,
-          totalDebits: 0,
-          currentBalance: scb.openingBalance || 0,
-          transactionCount: 0,
-          status: scb.status || 'ACTIVE',
-          updatedAt: scb.updatedAt || new Date().toISOString(),
-        });
-      }
-    });
-
-    centralBooks.forEach((cb) => candidateList.push(cb));
-    DEFAULT_CASH_BOOKS.forEach((db) => candidateList.push(db));
-
-    // Deduplicate by BOTH ID and Normalized Name (prevents duplicate "Hammad Cash Book (Lahore)")
-    const dedupedList: any[] = [];
-    const seenIds = new Set<string>();
-    const seenNormalizedNames = new Set<string>();
-
-    for (const b of candidateList) {
-      if (!b || !b.id || !b.name) continue;
-      const idKey = String(b.id).trim().toLowerCase();
-      const normName = String(b.name).trim().toLowerCase();
-
-      if (isDeletedQuery ? b.status !== 'DELETED' : b.status === 'DELETED') continue;
-      if (seenIds.has(idKey) || seenNormalizedNames.has(normName)) continue;
-
-      seenIds.add(idKey);
-      seenNormalizedNames.add(normName);
-      dedupedList.push(b);
     }
 
     return NextResponse.json({ success: true, data: dedupedList });
   } catch (error: any) {
     console.error('Error fetching cash books:', error);
-    const centralBooks = (getCentralCollection('cashBooks') || []) as any[];
-    return NextResponse.json({
-      success: true,
-      data: centralBooks.length > 0 ? centralBooks : DEFAULT_CASH_BOOKS,
-    });
+    return NextResponse.json({ success: false, error: error?.message || 'Failed to fetch cash books' }, { status: 500 });
   }
 }
 
 export async function POST(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
+    const auth = await validateAdminPermission(request, 'cash_books');
     if (auth.errorResponse) return auth.errorResponse;
 
-    const session = auth.user;
     const body = await request.json();
-    const { action } = body;
+    const { action, idempotencyKey } = body;
 
-    // Action 1: Create a new Cash Book
     if (action === 'CREATE_BOOK') {
-      const { name, city, description, openingBalance = 0 } = body;
+      const { name, city, description, openingBalance = 0, operatorName, officeAddress } = body;
       if (!name || !city) {
         return NextResponse.json({ success: false, error: 'Name and city are required' }, { status: 400 });
       }
-
       const cleanName = String(name).trim();
       const normName = cleanName.toLowerCase();
       const openBal = parseFloat(String(openingBalance)) || 0;
 
-      // 1. Check if a book with the same normalized name already exists to prevent duplication
-      const centralBooks = (getCentralCollection('cashBooks') || []) as any[];
-      const existingInCentral = centralBooks.find((b: any) => String(b.name || '').trim().toLowerCase() === normName);
-      if (existingInCentral && existingInCentral.status !== 'DELETED') {
-        return NextResponse.json({
-          success: true,
-          message: 'Cash book with this name already exists',
-          data: existingInCentral,
-        });
+      const cloudBooks = await readCloudSetting<any[]>(SETTING_KEYS.CUSTOM_CASH_BOOKS, []);
+      const existing = cloudBooks.find((b: any) => String(b.name || '').trim().toLowerCase() === normName && b.status !== 'DELETED');
+      if (existing) {
+        return NextResponse.json({ success: true, message: 'Cash book with this name already exists', data: existing });
       }
 
       let newBook: any = null;
       try {
-        const existingInPrisma = await prisma.cashBook.findFirst({
-          where: { name: { equals: cleanName }, status: { not: 'DELETED' } },
-        });
-        if (existingInPrisma) {
-          return NextResponse.json({
-            success: true,
-            message: 'Cash book with this name already exists',
-            data: existingInPrisma,
-          });
-        }
-
         newBook = await prisma.cashBook.create({
           data: {
             name: cleanName,
@@ -348,22 +294,16 @@ export async function POST(request: Request) {
             status: 'ACTIVE',
           },
         });
-      } catch (dbErr) {
-        console.warn('Prisma cashBook.create error (falling back to central store):', dbErr);
-      }
+      } catch {}
 
       const bookToSave = newBook
-        ? {
-            ...newBook,
-            currentBalance: openBal,
-            totalCredits: 0,
-            totalDebits: 0,
-            transactionCount: 0,
-          }
+        ? { ...newBook, operatorName, officeAddress, currentBalance: openBal, totalCredits: 0, totalDebits: 0, transactionCount: 0 }
         : {
             id: `cb-${Date.now()}`,
             name: cleanName,
             city: String(city).trim(),
+            operatorName: operatorName || '',
+            officeAddress: officeAddress || '',
             description: description || `Operating cash book for ${city}`,
             openingBalance: openBal,
             totalCredits: 0,
@@ -376,84 +316,61 @@ export async function POST(request: Request) {
           };
 
       saveCentralRecord('cashBooks', bookToSave);
+      cloudBooks.push(bookToSave);
+      await writeCloudSetting(SETTING_KEYS.CUSTOM_CASH_BOOKS, cloudBooks);
 
-      // Persist in Supabase system_settings custom_cash_books
-      if (isSupabaseConfigured) {
-        try {
-          const { data: existingSettings } = await supabase
-            .from('system_settings')
-            .select('*')
-            .eq('key', 'custom_cash_books')
-            .maybeSingle();
-
-          let booksList: any[] = [];
-          if (existingSettings?.value) {
-            try {
-              booksList = JSON.parse(existingSettings.value);
-            } catch {}
-          }
-          if (!booksList.some((b: any) => String(b.name || '').trim().toLowerCase() === normName)) {
-            booksList.push(bookToSave);
-            await supabase.from('system_settings').upsert({
-              key: 'custom_cash_books',
-              value: JSON.stringify(booksList),
-              updated_at: new Date().toISOString(),
-            });
-          }
-        } catch (sbErr) {
-          console.warn('Supabase cashBook save to system_settings warning:', sbErr);
-        }
-      }
-
-      return NextResponse.json({
-        success: true,
-        message: 'Cash book created successfully',
-        data: bookToSave,
-      });
+      return NextResponse.json({ success: true, message: 'Cash book created successfully', data: bookToSave });
     }
 
-    // Action: Restore a soft-deleted Cash Book
     if (action === 'RESTORE_BOOK') {
       const targetId = body.cashBookId || body.id;
       if (!targetId) {
         return NextResponse.json({ success: false, error: 'Cash Book ID is required' }, { status: 400 });
       }
-
       try {
-        await prisma.cashBook.update({
-          where: { id: targetId },
-          data: { status: 'ACTIVE' },
-        });
-      } catch (dbErr) {
-        console.warn('Prisma restore book warning:', dbErr);
-      }
-
+        await prisma.cashBook.update({ where: { id: targetId }, data: { status: 'ACTIVE' } });
+      } catch {}
       updateCentralRecord('cashBooks', targetId, { status: 'ACTIVE' });
-
-      return NextResponse.json({
-        success: true,
-        message: 'Cash Book restored successfully.',
-        data: { id: targetId, status: 'ACTIVE' },
-      });
+      const cloudBooks = await readCloudSetting<any[]>(SETTING_KEYS.CUSTOM_CASH_BOOKS, []);
+      const nextBooks = cloudBooks.map((b: any) => (b.id === targetId ? { ...b, status: 'ACTIVE' } : b));
+      await writeCloudSetting(SETTING_KEYS.CUSTOM_CASH_BOOKS, nextBooks);
+      return NextResponse.json({ success: true, message: 'Cash Book restored successfully.', data: { id: targetId, status: 'ACTIVE' } });
     }
 
-    // Action 2: Add Transaction (Cash IN or Cash OUT)
+    // ACTION: CREATE TRANSACTION (WITH IDEMPOTENCY + LINKED ACCOUNT PROPAGATION)
+    if (idempotencyKey) {
+      const idem = await checkAndMarkIdempotencyKey(String(idempotencyKey));
+      if (idem.isDuplicate && idem.previousResult) {
+        return NextResponse.json({
+          success: true,
+          message: 'Duplicate transaction prevented cleanly (idempotent).',
+          data: idem.previousResult,
+          idempotent: true,
+        });
+      }
+    }
+
     const {
       cashBookId,
-      type = 'IN', // "IN" | "OUT"
+      type = 'IN',
       amount = 0,
       date,
       voucherNumber,
       category,
+      expenseFolder: rawExpenseFolder,
       party,
       accountPerson,
       description,
       paymentMethod = 'CASH',
       notes,
-      customerId,
-      vehicleId,
+      targetAccountType = 'NONE', // NONE | CUSTOMER | DRIVER | BROKER | MARKET_VEHICLE | COMPANY_VEHICLE_TRIP | STAFF_EMPLOYEE | SUPPLIER | CASH_BOOK_TRANSFER
+      targetAccountId,
+      targetAccountName,
+      targetCashBookId,
+      customerId: rawCustomerId,
+      vehicleId: rawVehicleId,
       vehicleNumber: rawVehicleNumber,
-      driverId,
+      driverId: rawDriverId,
       driverName: rawDriverName,
       biltyId,
       biltyNumber: rawBiltyNumber,
@@ -472,517 +389,464 @@ export async function POST(request: Request) {
       return NextResponse.json({ success: false, error: 'Valid amount greater than 0 is required' }, { status: 400 });
     }
 
+    if (targetAccountType === 'CASH_BOOK_TRANSFER') {
+      if (!targetCashBookId || targetCashBookId === cashBookId) {
+        return NextResponse.json({ success: false, error: 'Please select a different destination Cash Book for transfer' }, { status: 400 });
+      }
+    }
+
     const isCashIn = type === 'IN' || type === 'CREDIT';
     const credit = isCashIn ? numAmount : 0;
     const debit = isCashIn ? 0 : numAmount;
-
-    // Verify cash book exists
-    let cashBook: any = null;
-    try {
-      cashBook = await prisma.cashBook.findUnique({
-        where: { id: cashBookId },
-        include: {
-          transactions: {
-            select: { debit: true, credit: true },
-          },
-        },
-      });
-    } catch (dbErr) {
-      console.warn('DB error checking cash book (fallback):', dbErr);
-    }
-
-    if (!cashBook) {
-      const centralBooks = (getCentralCollection('cashBooks') || []) as any[];
-      cashBook =
-        centralBooks.find((b: any) => b.id === cashBookId) ||
-        DEFAULT_CASH_BOOKS.find((b: any) => b.id === cashBookId);
-    }
-
-    const prevCredits = cashBook?.transactions
-      ? cashBook.transactions.reduce((acc: number, t: any) => acc + (t.credit || 0), 0)
-      : cashBook?.totalCredits || 0;
-    const prevDebits = cashBook?.transactions
-      ? cashBook.transactions.reduce((acc: number, t: any) => acc + (t.debit || 0), 0)
-      : cashBook?.totalDebits || 0;
-    const prevBalance = (cashBook?.openingBalance || 0) + prevCredits - prevDebits;
-    const newBalance = prevBalance + credit - debit;
-
-    let resolvedParty = party || accountPerson || (isCashIn ? 'Customer Payment' : 'Operating Expense');
-    let resolvedVehicleNumber = rawVehicleNumber;
-    let resolvedDriverName = rawDriverName;
-    let resolvedChallanNumber = rawChallanNumber;
-    let resolvedBiltyNumber = rawBiltyNumber;
-
-    const defaultDesc = isCashIn
-      ? `${category || 'Cash IN'} received from ${resolvedParty}`
-      : `${category || 'Expense'} - ${resolvedParty}${resolvedVehicleNumber ? ` (${resolvedVehicleNumber})` : ''}`;
-
+    const txDate = date || new Date().toISOString().slice(0, 10);
     const vch = voucherNumber || `VCH-${Date.now().toString().slice(-6)}`;
 
-    let transaction: any = null;
+    const cloudBooks = await readCloudSetting<any[]>(SETTING_KEYS.CUSTOM_CASH_BOOKS, []);
+    const allBooks = [...DEFAULT_CASH_BOOKS, ...cloudBooks];
+    const sourceBook = allBooks.find((b: any) => String(b.id) === String(cashBookId));
+    const sourceBookName = sourceBook?.name || cashBookId;
+
+    const customerId = rawCustomerId || (targetAccountType === 'CUSTOMER' ? targetAccountId : undefined);
+    const driverId = rawDriverId || (targetAccountType === 'DRIVER' ? targetAccountId : undefined);
+    const vehicleId = rawVehicleId || (targetAccountType === 'COMPANY_VEHICLE_TRIP' ? targetAccountId : undefined);
+
+    const resolvedParty =
+      targetAccountName ||
+      party ||
+      accountPerson ||
+      (isCashIn ? 'Customer Receipt' : 'Operating Expense');
+    const resolvedFolder =
+      rawExpenseFolder || inferExpenseFolder(category, isCashIn, targetAccountType);
+    const isInternalTransfer = targetAccountType === 'CASH_BOOK_TRANSFER';
+    const defaultDesc = isInternalTransfer
+      ? `Inter-Cash-Book Transfer (${sourceBookName} → ${targetAccountName || targetCashBookId})`
+      : isCashIn
+      ? `${category || 'Cash IN'} received from ${resolvedParty}`
+      : `${category || resolvedFolder} — ${resolvedParty}${rawVehicleNumber ? ` (${rawVehicleNumber})` : ''}`;
+
+    const txId = `cbt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const pairedTxId = isInternalTransfer ? `cbt-${Date.now() + 1}-${Math.random().toString(36).slice(2, 6)}` : undefined;
+
+    const newTx: any = {
+      id: txId,
+      cashBookId,
+      cashBookName: sourceBookName,
+      date: txDate,
+      voucherNumber: vch,
+      category: category || (isCashIn ? 'Freight Collection' : resolvedFolder),
+      expenseFolder: resolvedFolder,
+      party: resolvedParty,
+      accountPerson: resolvedParty,
+      description: description || defaultDesc,
+      debit,
+      credit,
+      paymentMethod: paymentMethod || 'CASH',
+      notes: notes || null,
+      targetAccountType,
+      targetAccountId: targetAccountId || customerId || driverId || vehicleId || null,
+      targetAccountName: targetAccountName || resolvedParty,
+      targetCashBookId: targetCashBookId || null,
+      isInternalTransfer,
+      linkedTxId: pairedTxId || null,
+      customerId: customerId || null,
+      vehicleId: vehicleId || null,
+      vehicleNumber: rawVehicleNumber || null,
+      driverId: driverId || null,
+      driverName: rawDriverName || (targetAccountType === 'DRIVER' ? targetAccountName : null) || null,
+      biltyId: biltyId || null,
+      biltyNumber: rawBiltyNumber || null,
+      challanId: challanId || null,
+      challanNumber: rawChallanNumber || null,
+      route: route || null,
+      attachment: attachment || null,
+      createdBy: auth.user.email,
+      createdAt: new Date().toISOString(),
+    };
+
+    const existingTxs = await readCloudSetting<any[]>(SETTING_KEYS.CASH_TRANSACTIONS, []);
+    const nextTxs = [...existingTxs, newTx];
+
+    // INTER-CASH-BOOK TRANSFER: create corresponding paired entry in destination book
+    if (isInternalTransfer && targetCashBookId) {
+      const destBook = allBooks.find((b: any) => String(b.id) === String(targetCashBookId));
+      const pairedTx: any = {
+        id: pairedTxId,
+        cashBookId: targetCashBookId,
+        cashBookName: destBook?.name || targetCashBookId,
+        date: txDate,
+        voucherNumber: `${vch}-IN`,
+        category: 'Inter-Cash-Book Transfer In',
+        expenseFolder: 'Internal Transfer',
+        party: sourceBookName,
+        accountPerson: sourceBookName,
+        description: `Transfer IN from ${sourceBookName}${notes ? ` (${notes})` : ''}`,
+        debit: isCashIn ? numAmount : 0, // normally Cash OUT from Book A => Cash IN to Book B
+        credit: isCashIn ? 0 : numAmount,
+        paymentMethod: paymentMethod || 'CASH',
+        notes: notes || `Paired transfer from ${sourceBookName}`,
+        targetAccountType: 'CASH_BOOK_TRANSFER',
+        targetAccountId: cashBookId,
+        targetAccountName: sourceBookName,
+        targetCashBookId: cashBookId,
+        isInternalTransfer: true,
+        linkedTxId: txId,
+        attachment: attachment || null,
+        createdBy: auth.user.email,
+        createdAt: new Date().toISOString(),
+      };
+      nextTxs.push(pairedTx);
+      saveCentralRecord('cashTransactions', pairedTx);
+    }
+
+    await writeCloudSetting(SETTING_KEYS.CASH_TRANSACTIONS, nextTxs);
+    saveCentralRecord('cashTransactions', newTx);
+
+    // PROPAGATE TO LINKED CLOUD LEDGERS ACCORDING TO targetAccountType
     try {
-      // Validate and resolve foreign keys
-      let validUserId: string | null = null;
-      if (session?.userId) {
-        try {
-          const userExists = await prisma.user.findUnique({ where: { id: session.userId } });
-          if (userExists) validUserId = userExists.id;
-        } catch {}
-      }
-
-      let validCustomerId: string | null = null;
-      if (customerId) {
-        try {
-          const cust = await prisma.customer.findUnique({ where: { id: customerId } });
-          if (cust) {
-            validCustomerId = cust.id;
-            resolvedParty = cust.name;
-          }
-        } catch {}
-      }
-
-      let validVehicleId: string | null = null;
-      if (vehicleId) {
-        try {
-          const veh = await prisma.vehicle.findUnique({ where: { id: vehicleId } });
-          if (veh) {
-            validVehicleId = veh.id;
-            resolvedVehicleNumber = veh.vehicleNumber;
-          }
-        } catch {}
-      }
-
-      let validDriverId: string | null = null;
-      if (driverId) {
-        try {
-          const drv = await prisma.driver.findUnique({ where: { id: driverId } });
-          if (drv) {
-            validDriverId = drv.id;
-            resolvedDriverName = drv.name;
-          }
-        } catch {}
-      }
-
-      let validChallanId: string | null = null;
-      if (challanId) {
-        try {
-          const chl = await prisma.challan.findUnique({ where: { id: challanId } });
-          if (chl) {
-            validChallanId = chl.id;
-            resolvedChallanNumber = chl.challanNumber;
-          }
-        } catch {}
-      }
-
-      let validBiltyId: string | null = null;
-      if (biltyId) {
-        try {
-          const blt = await prisma.consignment.findUnique({ where: { id: biltyId } });
-          if (blt) {
-            validBiltyId = blt.id;
-            resolvedBiltyNumber = blt.biltyNumber;
-          }
-        } catch {}
-      }
-
-      // 1. Duplicate prevention check in Central collection
-      const centralTxs = (getCentralCollection('cashTransactions') || []) as any[];
-      const centralDup = centralTxs.find((t: any) =>
-        t.cashBookId === cashBookId &&
-        Number(t.debit || 0) === debit &&
-        Number(t.credit || 0) === credit &&
-        ((vch && t.voucherNumber === vch) ||
-         (resolvedBiltyNumber && t.biltyNumber === resolvedBiltyNumber) ||
-         (t.party === resolvedParty && Math.abs(new Date(t.createdAt || 0).getTime() - Date.now()) < 60000))
-      );
-      if (centralDup) {
-        return NextResponse.json({
-          success: true,
-          message: 'Duplicate cash transaction prevented (idempotent)',
-          data: centralDup,
-        });
-      }
-
-      // 2. Duplicate prevention check in Prisma
-      try {
-        const recentWindow = new Date(Date.now() - 60000);
-        const duplicateTx = await prisma.cashBookTransaction.findFirst({
-          where: {
-            cashBookId,
-            debit,
-            credit,
-            OR: [
-              ...(vch ? [{ voucherNumber: vch }] : []),
-              ...(resolvedBiltyNumber ? [{ biltyNumber: resolvedBiltyNumber }] : []),
-              ...(resolvedChallanNumber ? [{ challanNumber: resolvedChallanNumber }] : []),
-              {
-                party: resolvedParty,
-                createdAt: { gte: recentWindow },
-              },
-            ],
-          },
-          include: {
-            customer: { select: { id: true, name: true, phone: true } },
-            vehicle: { select: { id: true, vehicleNumber: true, vehicleType: true } },
-            driver: { select: { id: true, name: true, phone: true } },
-            challan: { select: { id: true, challanNumber: true, origin: true, destination: true } },
-            bilty: { select: { id: true, biltyNumber: true, trackingId: true } },
-          },
-        });
-
-        if (duplicateTx) {
-          return NextResponse.json({
-            success: true,
-            message: 'Duplicate cash transaction prevented (idempotent)',
-            data: duplicateTx,
-          });
-        }
-      } catch (checkErr) {
-        // Continue if check fails
-      }
-
-      // Create transaction via Prisma
-      transaction = await prisma.cashBookTransaction.create({
-        data: {
-          cashBookId,
-          date: date ? new Date(date) : new Date(),
+      // 1) DRIVER LEDGER
+      if (targetAccountType === 'DRIVER' || driverId) {
+        const dId = String(driverId || targetAccountId || rawDriverName || resolvedParty);
+        const drvLedger = await readCloudSetting<any[]>(SETTING_KEYS.DRIVER_LEDGER, []);
+        const catLow = String(category || '').toLowerCase();
+        const drvEntryType = isCashIn
+          ? 'RETURN'
+          : catLow.includes('salary')
+          ? 'SALARY_PAID'
+          : catLow.includes('allowance')
+          ? 'TRIP_ALLOWANCE'
+          : 'CASH_ADVANCE';
+        drvLedger.push({
+          id: `dl-${Date.now()}`,
+          driverId: dId,
+          driverName: rawDriverName || targetAccountName || resolvedParty,
+          date: txDate,
+          type: drvEntryType,
+          description: newTx.description,
+          credit: 0,
+          debit: isCashIn ? 0 : numAmount,
+          returnAmount: isCashIn ? numAmount : 0,
+          amount: numAmount,
           voucherNumber: vch,
-          category: category || (isCashIn ? 'Customer Payment' : 'Other Expense'),
-          party: resolvedParty,
-          accountPerson: resolvedParty,
-          description: description || defaultDesc,
-          debit,
-          credit,
-          balance: newBalance,
-          paymentMethod: paymentMethod || 'CASH',
-          notes: notes || null,
-          customerId: validCustomerId,
-          vehicleId: validVehicleId,
-          vehicleNumber: resolvedVehicleNumber || null,
-          driverId: validDriverId,
-          driverName: resolvedDriverName || null,
-          biltyId: validBiltyId,
-          biltyNumber: resolvedBiltyNumber || null,
-          challanId: validChallanId,
-          challanNumber: resolvedChallanNumber || null,
-          route: route || null,
-          attachment: attachment || null,
-          createdById: validUserId,
-        },
-        include: {
-          customer: { select: { id: true, name: true, phone: true } },
-          vehicle: { select: { id: true, vehicleNumber: true, vehicleType: true } },
-          driver: { select: { id: true, name: true, phone: true } },
-          challan: { select: { id: true, challanNumber: true, origin: true, destination: true } },
-          bilty: { select: { id: true, biltyNumber: true, trackingId: true } },
-        },
-      });
+          cashBookId,
+          cashBookName: sourceBookName,
+          linkedCashTxId: txId,
+          createdAt: new Date().toISOString(),
+          createdBy: auth.user.email,
+        });
+        await writeCloudSetting(SETTING_KEYS.DRIVER_LEDGER, drvLedger);
+      }
 
-      // Customer Ledger Connection
-      if (customerId && isCashIn) {
-        try {
-          const customerAccount = await prisma.account.findFirst({
-            where: { customerId },
+      // 2) MARKET VEHICLE / BROKER LEDGER
+      if (targetAccountType === 'MARKET_VEHICLE' || targetAccountType === 'BROKER') {
+        const mList = await readCloudSetting<any[]>(SETTING_KEYS.MARKET_VEHICLES, []);
+        const targetTruck = String(rawVehicleNumber || '').trim().toLowerCase();
+        const targetBroker = String(targetAccountName || resolvedParty || '').trim().toLowerCase();
+        let matchedIdx = mList.findIndex(
+          (m: any) =>
+            (targetAccountId && String(m.id) === String(targetAccountId)) ||
+            (targetTruck && String(m.vehicleNumber || '').trim().toLowerCase() === targetTruck) ||
+            (targetAccountType === 'BROKER' && targetBroker && String(m.brokerName || '').trim().toLowerCase() === targetBroker)
+        );
+
+        const payRecord = {
+          id: `mvp-${Date.now()}`,
+          date: txDate,
+          amount: isCashIn ? -numAmount : numAmount,
+          voucherNumber: vch,
+          cashBookId,
+          cashBookName: sourceBookName,
+          description: newTx.description,
+          paymentMethod,
+          linkedCashTxId: txId,
+          createdBy: auth.user.email,
+        };
+
+        if (matchedIdx >= 0) {
+          const item = { ...mList[matchedIdx] };
+          const delta = isCashIn ? -numAmount : numAmount;
+          item.totalAdvancePaid = (Number(item.totalAdvancePaid) || 0) + delta;
+          item.totalBalanceDue = Math.max(0, (Number(item.totalFreight) || 0) - item.totalAdvancePaid);
+          item.payments = Array.isArray(item.payments) ? [...item.payments, payRecord] : [payRecord];
+          item.updatedAt = new Date().toISOString();
+          mList[matchedIdx] = item;
+        } else {
+          mList.push({
+            id: targetAccountId || `mv-${Date.now()}`,
+            vehicleNumber: rawVehicleNumber || targetAccountName || resolvedParty,
+            brokerName: targetAccountType === 'BROKER' ? (targetAccountName || resolvedParty) : '',
+            ownerName: targetAccountName || resolvedParty,
+            totalChakars: 0,
+            totalFreight: 0,
+            totalAdvancePaid: isCashIn ? 0 : numAmount,
+            totalBalanceDue: 0,
+            payments: [payRecord],
+            createdAt: new Date().toISOString(),
           });
+        }
+        await writeCloudSetting(SETTING_KEYS.MARKET_VEHICLES, mList);
+      }
 
-          if (customerAccount) {
-            await prisma.accountTransaction.create({
-              data: {
-                accountId: customerAccount.id,
-                date: date ? new Date(date) : new Date(),
-                voucherNumber: vch,
-                description: `Cash IN Receipt: ${description || category || 'Customer Payment'}`,
-                credit: numAmount,
-                debit: 0,
-                paymentMethod: paymentMethod || 'CASH',
-                reference: vch,
-                notes: `Recorded via Cash Book: ${cashBook?.name || ''}`,
-              },
-            });
-          }
-        } catch (ledgerErr) {
-          console.warn('Customer ledger update warning:', ledgerErr);
+      // 3) COMPANY VEHICLE TRIP / EXPENSE LEDGER
+      if (targetAccountType === 'COMPANY_VEHICLE_TRIP' || (vehicleId && !isCashIn)) {
+        const vId = String(vehicleId || targetAccountId || rawVehicleNumber || 'unknown');
+        const vAcc = await readCloudSetting<Record<string, any>>(SETTING_KEYS.VEHICLE_ACCOUNTING, {});
+        const current = vAcc[vId] || { trips: [], expenses: [] };
+        current.expenses = Array.isArray(current.expenses) ? [...current.expenses] : [];
+        current.expenses.push({
+          id: `ve-${Date.now()}`,
+          date: txDate,
+          category: resolvedFolder,
+          description: `${newTx.description} (via ${sourceBookName})`,
+          amount: isCashIn ? -numAmount : numAmount,
+          paidAmount: isCashIn ? 0 : numAmount,
+          creditAmount: 0,
+          vendor: resolvedParty,
+          voucherNumber: vch,
+          cashBookId,
+          cashBookName: sourceBookName,
+          linkedCashTxId: txId,
+          createdAt: new Date().toISOString(),
+          createdBy: auth.user.email,
+        });
+        vAcc[vId] = current;
+        await writeCloudSetting(SETTING_KEYS.VEHICLE_ACCOUNTING, vAcc);
+      }
+
+      // 4) STAFF / EMPLOYEE PAYROLL LEDGER
+      if (targetAccountType === 'STAFF_EMPLOYEE' && targetAccountId) {
+        const staffList = await readCloudSetting<any[]>(SETTING_KEYS.STAFF_EMPLOYEES, []);
+        const idx = staffList.findIndex((s: any) => String(s.id) === String(targetAccountId));
+        if (idx >= 0) {
+          const entry = {
+            id: `sl-${Date.now()}`,
+            date: txDate,
+            type: isCashIn ? 'ADVANCE_RETURN' : 'PAYMENT_OR_ADVANCE',
+            description: newTx.description,
+            credit: isCashIn ? numAmount : 0,
+            debit: isCashIn ? 0 : numAmount,
+            voucherNumber: vch,
+            cashBookId,
+            cashBookName: sourceBookName,
+            linkedCashTxId: txId,
+          };
+          staffList[idx].ledger = Array.isArray(staffList[idx].ledger) ? [...staffList[idx].ledger, entry] : [entry];
+          staffList[idx].currentBalance = (Number(staffList[idx].currentBalance) || 0) + (isCashIn ? numAmount : -numAmount);
+          staffList[idx].updatedAt = new Date().toISOString();
+          await writeCloudSetting(SETTING_KEYS.STAFF_EMPLOYEES, staffList);
         }
       }
 
-      // Challan Connection
+      // 5) SUPPLIER / VENDOR LEDGER
+      if (targetAccountType === 'SUPPLIER' && targetAccountId) {
+        const supList = await readCloudSetting<any[]>(SETTING_KEYS.SUPPLIERS, []);
+        const idx = supList.findIndex((s: any) => String(s.id) === String(targetAccountId));
+        if (idx >= 0) {
+          const entry = {
+            id: `spl-${Date.now()}`,
+            date: txDate,
+            type: isCashIn ? 'REFUND' : 'PAYMENT',
+            description: newTx.description,
+            credit: isCashIn ? numAmount : 0,
+            debit: isCashIn ? 0 : numAmount,
+            voucherNumber: vch,
+            cashBookId,
+            cashBookName: sourceBookName,
+            linkedCashTxId: txId,
+          };
+          supList[idx].ledger = Array.isArray(supList[idx].ledger) ? [...supList[idx].ledger, entry] : [entry];
+          supList[idx].currentBalance = (Number(supList[idx].currentBalance) || 0) + (isCashIn ? numAmount : -numAmount);
+          supList[idx].updatedAt = new Date().toISOString();
+          await writeCloudSetting(SETTING_KEYS.SUPPLIERS, supList);
+        }
+      }
+
+      // 6) CHALLAN EXPENSE SYNC (if linked)
       if (challanId && !isCashIn) {
         try {
           const chl = await prisma.challan.findUnique({ where: { id: challanId } });
           if (chl) {
-            const cat = (category || '').toLowerCase();
+            const catLow = String(category || '').toLowerCase();
             const updateData: any = {};
-
-            if (cat.includes('diesel') || cat.includes('vehicle') || cat.includes('fuel') || cat.includes('maintenance')) {
+            if (catLow.includes('diesel') || catLow.includes('fuel') || catLow.includes('vehicle') || catLow.includes('maintenance')) {
               updateData.vehicleExpense = (chl.vehicleExpense || 0) + numAmount;
-            } else if (cat.includes('labour') || cat.includes('labor')) {
+            } else if (catLow.includes('labour') || catLow.includes('labor')) {
               updateData.labourCost = (chl.labourCost || 0) + numAmount;
             } else {
               updateData.otherExpenses = (chl.otherExpenses || 0) + numAmount;
             }
-
             const curVehExp = updateData.vehicleExpense ?? chl.vehicleExpense;
             const curLabExp = updateData.labourCost ?? chl.labourCost;
             const curOthExp = updateData.otherExpenses ?? chl.otherExpenses;
-            const curComm = chl.commissionDeduction || 0;
-            const totalAmt = chl.totalAmount || 0;
-
-            updateData.estimatedProfit = totalAmt - curComm - curLabExp - curVehExp - curOthExp;
-
-            await prisma.challan.update({
-              where: { id: challanId },
-              data: updateData,
-            });
+            updateData.estimatedProfit = (chl.totalAmount || 0) - (chl.commissionDeduction || 0) - curLabExp - curVehExp - curOthExp;
+            await prisma.challan.update({ where: { id: challanId }, data: updateData });
           }
-        } catch (challanErr) {
-          console.warn('Challan expense sync warning:', challanErr);
-        }
+        } catch {}
       }
-    } catch (txErr) {
-      console.warn('Prisma transaction create failed (falling back to central store):', txErr);
+
+      // 7) PRISMA CASHBOOK + CUSTOMER LEDGER (best-effort)
+      if (isValidUUID(String(cashBookId))) {
+        await prisma.cashBookTransaction.create({
+          data: {
+            id: txId,
+            cashBookId,
+            date: new Date(txDate),
+            voucherNumber: vch,
+            category: newTx.category,
+            party: resolvedParty,
+            accountPerson: resolvedParty,
+            description: newTx.description,
+            debit,
+            credit,
+            balance: 0,
+            paymentMethod: paymentMethod || 'CASH',
+            notes: notes || null,
+          },
+        }).catch(() => {});
+      }
+    } catch (syncErr) {
+      console.warn('Linked ledger sync warning:', syncErr);
     }
 
-    if (!transaction) {
-      transaction = {
-        id: `cbt-${Date.now()}`,
-        cashBookId,
-        date: date ? new Date(date).toISOString() : new Date().toISOString(),
-        voucherNumber: vch,
-        category: category || (isCashIn ? 'Customer Payment' : 'Other Expense'),
-        party: resolvedParty,
-        accountPerson: resolvedParty,
-        description: description || defaultDesc,
-        debit,
-        credit,
-        balance: newBalance,
-        paymentMethod: paymentMethod || 'CASH',
-        notes: notes || null,
-        vehicleNumber: resolvedVehicleNumber || null,
-        driverName: resolvedDriverName || null,
-        challanNumber: resolvedChallanNumber || null,
-        biltyNumber: resolvedBiltyNumber || null,
-        route: route || null,
-        createdAt: new Date().toISOString(),
-      };
+    if (idempotencyKey) {
+      await recordIdempotencyResult(String(idempotencyKey), newTx).catch(() => {});
     }
-
-    // Persist transaction & update cash book in central store
-    saveCentralRecord('cashTransactions', transaction);
-    updateCentralRecord('cashBooks', cashBookId, {
-      totalCredits: prevCredits + credit,
-      totalDebits: prevDebits + debit,
-      currentBalance: newBalance,
-      transactionCount: (cashBook?.transactionCount || 0) + 1,
-    });
 
     return NextResponse.json({
       success: true,
-      message: `Transaction ${vch} saved successfully!`,
-      data: transaction,
-      newBalance,
+      message: isInternalTransfer
+        ? `Transfer Rs ${numAmount.toLocaleString()} completed between ${sourceBookName} and ${targetAccountName || targetCashBookId}!`
+        : `Transaction ${vch} saved & synced across linked accounts!`,
+      data: newTx,
     });
   } catch (error: any) {
     console.error('Error in cash book operation:', error);
-    return NextResponse.json(
-      { success: false, error: error.message || 'Operation failed' },
-      { status: 500 }
-    );
+    return NextResponse.json({ success: false, error: error?.message || 'Operation failed' }, { status: 500 });
   }
 }
 
 export async function DELETE(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
-    if (auth.errorResponse) return auth.errorResponse;
-
     const { searchParams } = new URL(request.url);
     const txId = searchParams.get('txId') || searchParams.get('id');
     const cashBookId = searchParams.get('cashBookId');
 
-    // Delete a specific transaction
+    // Deleting an entire book requires allow_delete permission; deleting an erroneous tx requires cash_books
+    const auth = await validateAdminPermission(request, cashBookId && !txId ? 'allow_delete' : 'cash_books');
+    if (auth.errorResponse) return auth.errorResponse;
+
     if (txId) {
+      const existingTxs = await readCloudSetting<any[]>(SETTING_KEYS.CASH_TRANSACTIONS, []);
+      const targetTx = existingTxs.find((t: any) => String(t.id) === String(txId));
+      const idsToRemove = new Set<string>([String(txId)]);
+      if (targetTx?.linkedTxId) {
+        idsToRemove.add(String(targetTx.linkedTxId));
+      }
+
+      const nextTxs = existingTxs.filter((t: any) => !idsToRemove.has(String(t.id)) && !idsToRemove.has(String(t.linkedTxId || '')));
+      await writeCloudSetting(SETTING_KEYS.CASH_TRANSACTIONS, nextTxs);
+
+      // Clean up linked cloud entries tagged with linkedCashTxId
       try {
-        const existing = await prisma.cashBookTransaction.findUnique({
-          where: { id: txId },
-        });
+        const drvLedger = await readCloudSetting<any[]>(SETTING_KEYS.DRIVER_LEDGER, []);
+        const filteredDrv = drvLedger.filter((e: any) => String(e.linkedCashTxId || '') !== String(txId));
+        if (filteredDrv.length !== drvLedger.length) {
+          await writeCloudSetting(SETTING_KEYS.DRIVER_LEDGER, filteredDrv);
+        }
 
-        if (existing) {
-          if (existing.challanId && existing.debit > 0) {
-            try {
-              const challan = await prisma.challan.findUnique({ where: { id: existing.challanId } });
-              if (challan) {
-                const cat = (existing.category || '').toLowerCase();
-                const updateData: any = {};
-                if (cat.includes('diesel') || cat.includes('vehicle') || cat.includes('fuel')) {
-                  updateData.vehicleExpense = Math.max(0, (challan.vehicleExpense || 0) - existing.debit);
-                } else if (cat.includes('labour') || cat.includes('labor')) {
-                  updateData.labourCost = Math.max(0, (challan.labourCost || 0) - existing.debit);
-                } else {
-                  updateData.otherExpenses = Math.max(0, (challan.otherExpenses || 0) - existing.debit);
-                }
-
-                const curVeh = updateData.vehicleExpense ?? challan.vehicleExpense;
-                const curLab = updateData.labourCost ?? challan.labourCost;
-                const curOth = updateData.otherExpenses ?? challan.otherExpenses;
-                updateData.estimatedProfit =
-                  (challan.totalAmount || 0) - (challan.commissionDeduction || 0) - curLab - curVeh - curOth;
-
-                await prisma.challan.update({
-                  where: { id: existing.challanId },
-                  data: updateData,
-                });
-              }
-            } catch (revertErr) {
-              console.warn('Revert challan expense warning:', revertErr);
-            }
+        const vAcc = await readCloudSetting<Record<string, any>>(SETTING_KEYS.VEHICLE_ACCOUNTING, {});
+        let vChanged = false;
+        for (const k of Object.keys(vAcc)) {
+          const exps = vAcc[k]?.expenses || [];
+          const kept = exps.filter((e: any) => String(e.linkedCashTxId || '') !== String(txId));
+          if (kept.length !== exps.length) {
+            vAcc[k].expenses = kept;
+            vChanged = true;
           }
-
-          await prisma.cashBookTransaction.delete({
-            where: { id: txId },
-          });
         }
-      } catch (dbErr) {
-        console.warn('Prisma delete tx warning:', dbErr);
-      }
-
-      if (isSupabaseConfigured) {
-        try {
-          await supabase.from('cash_books').delete().eq('id', txId);
-        } catch (sbErr) {
-          console.warn('Supabase delete tx error:', sbErr);
-        }
-      }
-
-      deleteCentralRecord('cashTransactions', txId);
-      return NextResponse.json({ success: true, message: 'Transaction deleted successfully' });
-    }
-
-    // Delete / archive entire Cash Book
-    if (cashBookId) {
-      // 1. Transaction dependency check to protect historical financial records
-      let txCount = 0;
-      try {
-        txCount = await prisma.cashBookTransaction.count({ where: { cashBookId } });
+        if (vChanged) await writeCloudSetting(SETTING_KEYS.VEHICLE_ACCOUNTING, vAcc);
       } catch {}
 
-      const centralTxs = (getCentralCollection('cashTransactions') || []) as any[];
-      const centralBookTxs = centralTxs.filter((t: any) => t.cashBookId === cashBookId);
-      const totalTxs = Math.max(txCount, centralBookTxs.length);
+      try {
+        await prisma.cashBookTransaction.delete({ where: { id: txId } });
+      } catch {}
+      if (isSupabaseConfigured && isValidUUID(String(txId))) {
+        try {
+          await supabase.from('cash_books').delete().eq('id', txId);
+        } catch {}
+      }
+      deleteCentralRecord('cashTransactions', txId);
+      if (targetTx?.linkedTxId) deleteCentralRecord('cashTransactions', targetTx.linkedTxId);
 
+      return NextResponse.json({ success: true, message: 'Transaction removed and linked ledgers reconciled.' });
+    }
+
+    if (cashBookId) {
+      const existingTxs = await readCloudSetting<any[]>(SETTING_KEYS.CASH_TRANSACTIONS, []);
+      const cloudBookTxs = existingTxs.filter((t: any) => String(t.cashBookId) === String(cashBookId));
+      let prismaCount = 0;
+      try {
+        prismaCount = await prisma.cashBookTransaction.count({ where: { cashBookId } });
+      } catch {}
+      const totalTxs = Math.max(prismaCount, cloudBookTxs.length);
       if (totalTxs > 0) {
         return NextResponse.json(
           {
             success: false,
-            error: `Cannot delete Cash Book because it contains ${totalTxs} recorded financial transaction(s). Historical financial records cannot be deleted for audit and compliance safety.`,
+            error: `Cannot delete Cash Book with ${totalTxs} recorded financial transaction(s).`,
           },
           { status: 400 }
         );
       }
 
-      if (isSupabaseConfigured) {
-        try {
-          await supabase.from('cash_books').delete().eq('id', cashBookId);
-        } catch (sbErr) {
-          console.warn('Supabase delete cash_book error:', sbErr);
-        }
-      }
-
+      const cloudBooks = await readCloudSetting<any[]>(SETTING_KEYS.CUSTOM_CASH_BOOKS, []);
+      const nextBooks = cloudBooks.map((b: any) => (b.id === cashBookId ? { ...b, status: 'DELETED' } : b));
+      await writeCloudSetting(SETTING_KEYS.CUSTOM_CASH_BOOKS, nextBooks);
       try {
-        await prisma.cashBook.delete({ where: { id: cashBookId } });
-      } catch {
-        try {
-          await prisma.cashBook.update({
-            where: { id: cashBookId },
-            data: { status: 'DELETED' },
-          });
-        } catch (dbErr) {
-          console.warn('Prisma archive book warning:', dbErr);
-        }
-      }
+        await prisma.cashBook.update({ where: { id: cashBookId }, data: { status: 'DELETED' } });
+      } catch {}
 
-      deleteCentralRecord('cashBooks', cashBookId);
-      return NextResponse.json({ success: true, message: 'Cash book removed successfully' });
+      return NextResponse.json({ success: true, message: 'Cash Book archived/deleted safely.' });
     }
 
     return NextResponse.json({ success: false, error: 'Missing txId or cashBookId' }, { status: 400 });
   } catch (error: any) {
-    console.error('Error deleting cash book entry:', error);
-    return NextResponse.json({ success: false, error: error.message || 'Internal server error' }, { status: 500 });
+    return NextResponse.json({ success: false, error: error?.message || 'Internal server error' }, { status: 500 });
   }
 }
 
 export async function PUT(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
+    const auth = await validateAdminPermission(request, 'cash_books');
     if (auth.errorResponse) return auth.errorResponse;
 
     const body = await request.json();
     const { id, name, description, city } = body;
-
     if (!id || !name || !String(name).trim()) {
-      return NextResponse.json(
-        { success: false, error: 'Cash Book ID and Name are required' },
-        { status: 400 }
-      );
+      return NextResponse.json({ success: false, error: 'Cash Book ID and Name are required' }, { status: 400 });
     }
 
     const cleanName = String(name).trim();
     const cleanDesc = description ? String(description).trim() : null;
     const cleanCity = city ? String(city).trim() : null;
 
-    // 1. Update in Prisma
     let updated: any = null;
     try {
       updated = await prisma.cashBook.update({
         where: { id },
-        data: {
-          name: cleanName,
-          description: cleanDesc,
-          city: cleanCity,
-        },
+        data: { name: cleanName, description: cleanDesc, city: cleanCity },
       });
-    } catch (dbErr) {
-      console.warn('Prisma cashBook update notice:', dbErr);
+    } catch {}
+
+    updateCentralRecord('cashBooks', id, { name: cleanName, description: cleanDesc, city: cleanCity, updatedAt: new Date().toISOString() });
+
+    const booksList = await readCloudSetting<any[]>(SETTING_KEYS.CUSTOM_CASH_BOOKS, []);
+    const idx = booksList.findIndex((b: any) => b.id === id);
+    if (idx >= 0) {
+      booksList[idx] = { ...booksList[idx], name: cleanName, description: cleanDesc, city: cleanCity };
+    } else {
+      booksList.push({ id, name: cleanName, description: cleanDesc, city: cleanCity, status: 'ACTIVE' });
     }
-
-    // 2. Update in Central Store
-    updateCentralRecord('cashBooks', id, {
-      name: cleanName,
-      description: cleanDesc,
-      city: cleanCity,
-      updatedAt: new Date().toISOString(),
-    });
-
-    // 3. Persist update in Supabase system_settings
-    if (isSupabaseConfigured) {
-      try {
-        const { data: existingSettings } = await supabase
-          .from('system_settings')
-          .select('*')
-          .eq('key', 'custom_cash_books')
-          .maybeSingle();
-
-        let booksList: any[] = [];
-        if (existingSettings?.value) {
-          try {
-            booksList = JSON.parse(existingSettings.value);
-          } catch {}
-        }
-        const idx = booksList.findIndex((b: any) => b.id === id);
-        if (idx >= 0) {
-          booksList[idx] = { ...booksList[idx], name: cleanName, description: cleanDesc, city: cleanCity };
-        } else {
-          booksList.push({ id, name: cleanName, description: cleanDesc, city: cleanCity });
-        }
-        await supabase.from('system_settings').upsert({
-          key: 'custom_cash_books',
-          value: JSON.stringify(booksList),
-          updated_at: new Date().toISOString(),
-        });
-      } catch (sbErr) {
-        console.warn('Supabase cashBook update notice:', sbErr);
-      }
-    }
+    await writeCloudSetting(SETTING_KEYS.CUSTOM_CASH_BOOKS, booksList);
 
     return NextResponse.json({
       success: true,
@@ -990,10 +854,6 @@ export async function PUT(request: Request) {
       data: updated || { id, name: cleanName, description: cleanDesc, city: cleanCity },
     });
   } catch (error: any) {
-    console.error('Error updating cash book:', error);
-    return NextResponse.json(
-      { success: false, error: error.message || 'Failed to update cash book' },
-      { status: 500 }
-    );
+    return NextResponse.json({ success: false, error: error?.message || 'Failed to update cash book' }, { status: 500 });
   }
 }

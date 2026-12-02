@@ -76,6 +76,105 @@ export default function SettingsPage() {
   const [passwordLoading, setPasswordLoading] = useState(false);
   const [passwordFeedback, setPasswordFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null);
 
+  // Authorized Safe Deletion Hub & Sequential Starting Numbers
+  const [safeHubAuthorized, setSafeHubAuthorized] = useState<boolean>(false);
+  const [loadingSafeHub, setLoadingSafeHub] = useState<boolean>(false);
+  const [safeEntityTab, setSafeEntityTab] = useState<"customers" | "vehicles" | "drivers" | "bilties">("customers");
+  const [safeEntities, setSafeEntities] = useState<Record<string, any[]>>({
+    customers: [],
+    vehicles: [],
+    drivers: [],
+    bilties: [],
+  });
+  const [seqForm, setSeqForm] = useState({ BILTY: "1000", CHALLAN: "100", INVOICE: "1000", ST_BILL: "100" });
+  const [savingSeq, setSavingSeq] = useState(false);
+  const [safeDeleteTarget, setSafeDeleteTarget] = useState<{ type: "CUSTOMER" | "VEHICLE" | "DRIVER" | "BILTY"; item: any } | null>(null);
+  const [safeDeleting, setSafeDeleting] = useState(false);
+
+  const loadSafeHub = async () => {
+    try {
+      setLoadingSafeHub(true);
+      const res = await fetch("/api/admin/safe-delete", { cache: "no-store" });
+      if (res.status === 403 || res.status === 401) {
+        setSafeHubAuthorized(false);
+        return;
+      }
+      const data = await res.json();
+      if (data.success) {
+        setSafeHubAuthorized(true);
+        if (data.sequences) {
+          setSeqForm({
+            BILTY: String(data.sequences.BILTY ?? 1000),
+            CHALLAN: String(data.sequences.CHALLAN ?? 100),
+            INVOICE: String(data.sequences.INVOICE ?? 1000),
+            ST_BILL: String(data.sequences.ST_BILL ?? 100),
+          });
+        }
+        if (data.entities) setSafeEntities(data.entities);
+      }
+    } catch {
+      setSafeHubAuthorized(false);
+    } finally {
+      setLoadingSafeHub(false);
+    }
+  };
+
+  useEffect(() => {
+    loadSafeHub();
+  }, []);
+
+  const handleSaveSequences = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingSeq(true);
+    try {
+      const res = await fetch("/api/admin/safe-delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "update_sequences",
+          BILTY: Number(seqForm.BILTY),
+          CHALLAN: Number(seqForm.CHALLAN),
+          INVOICE: Number(seqForm.INVOICE),
+          ST_BILL: Number(seqForm.ST_BILL),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || "Failed to save sequences");
+      setFeedback({ type: "success", message: "Sequential starting numbers updated across cloud modules." });
+      setTimeout(() => setFeedback(null), 4000);
+    } catch (err: any) {
+      setFeedback({ type: "error", message: err.message || "Error saving sequential numbers." });
+    } finally {
+      setSavingSeq(false);
+    }
+  };
+
+  const handleConfirmSafeDelete = async () => {
+    if (!safeDeleteTarget) return;
+    setSafeDeleting(true);
+    try {
+      const res = await fetch("/api/admin/safe-delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "safe_delete",
+          entityType: safeDeleteTarget.type,
+          id: safeDeleteTarget.item.id,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || "Failed to archive/delete record");
+      setFeedback({ type: "success", message: data.message || "Record safely archived." });
+      setSafeDeleteTarget(null);
+      await loadSafeHub();
+      setTimeout(() => setFeedback(null), 4000);
+    } catch (err: any) {
+      setFeedback({ type: "error", message: err.message || "Failed to delete record." });
+    } finally {
+      setSafeDeleting(false);
+    }
+  };
+
   // Cargo & Goods Specifications state
   const [cargoTypes, setCargoTypes] = useState<string[]>(CARGO_DESCRIPTION_OPTIONS);
   const [newCargoInput, setNewCargoInput] = useState("");
@@ -1635,6 +1734,195 @@ export default function SettingsPage() {
               </CardFooter>
             </form>
           </Card>
+
+          {/* SEQUENTIAL DOCUMENT STARTING NUMBERS */}
+          {safeHubAuthorized && (
+            <Card className="rounded-2xl border-slate-200 dark:border-slate-800 shadow-sm">
+              <CardHeader className="p-6 border-b border-slate-100 dark:border-slate-800/80">
+                <CardTitle className="text-lg font-black text-slate-900 dark:text-white flex items-center gap-2">
+                  <ArrowRight className="w-5 h-5 text-spd-blue" />
+                  Sequential Numbering Sequences
+                </CardTitle>
+                <CardDescription className="text-xs text-slate-500 mt-0.5">
+                  Configure next starting sequential numbers for Bilty, Challan, Freight Invoices, and Sales Tax Bills.
+                </CardDescription>
+              </CardHeader>
+              <form onSubmit={handleSaveSequences}>
+                <CardContent className="p-6 grid grid-cols-2 sm:grid-cols-4 gap-4">
+                  <div>
+                    <Label className="text-xs font-bold">Bilty Next #</Label>
+                    <Input
+                      type="number"
+                      min="1"
+                      value={seqForm.BILTY}
+                      onChange={(e) => setSeqForm({ ...seqForm, BILTY: e.target.value })}
+                      className="mt-1 h-9 font-mono text-xs font-bold"
+                    />
+                  </div>
+                  <div>
+                    <Label className="text-xs font-bold">Challan Next #</Label>
+                    <Input
+                      type="number"
+                      min="1"
+                      value={seqForm.CHALLAN}
+                      onChange={(e) => setSeqForm({ ...seqForm, CHALLAN: e.target.value })}
+                      className="mt-1 h-9 font-mono text-xs font-bold"
+                    />
+                  </div>
+                  <div>
+                    <Label className="text-xs font-bold">Invoice Next #</Label>
+                    <Input
+                      type="number"
+                      min="1"
+                      value={seqForm.INVOICE}
+                      onChange={(e) => setSeqForm({ ...seqForm, INVOICE: e.target.value })}
+                      className="mt-1 h-9 font-mono text-xs font-bold"
+                    />
+                  </div>
+                  <div>
+                    <Label className="text-xs font-bold">Sales Tax Bill #</Label>
+                    <Input
+                      type="number"
+                      min="1"
+                      value={seqForm.ST_BILL}
+                      onChange={(e) => setSeqForm({ ...seqForm, ST_BILL: e.target.value })}
+                      className="mt-1 h-9 font-mono text-xs font-bold"
+                    />
+                  </div>
+                </CardContent>
+                <CardFooter className="p-5 border-t bg-slate-50/50 dark:bg-slate-800/30 flex justify-end">
+                  <Button type="submit" disabled={savingSeq} className="bg-spd-blue hover:bg-blue-800 text-white text-xs font-bold rounded-xl gap-2 h-9">
+                    {savingSeq ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                    Save Sequence Numbers
+                  </Button>
+                </CardFooter>
+              </form>
+            </Card>
+          )}
+
+          {/* AUTHORIZED SAFE DELETION / ARCHIVAL HUB */}
+          <Card className="rounded-2xl border-rose-200 dark:border-rose-900/50 shadow-sm">
+            <CardHeader className="p-6 border-b border-rose-100 dark:border-rose-900/40 bg-rose-50/30 dark:bg-rose-950/10">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <CardTitle className="text-lg font-black text-rose-700 dark:text-rose-400 flex items-center gap-2">
+                    <Trash2 className="w-5 h-5" />
+                    Authorized Safe Deletion &amp; Archival Hub
+                  </CardTitle>
+                  <CardDescription className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                    Centralized deletion/archival controls removed from outer operational tables to prevent accidental data loss. Requires <strong>Allow Delete</strong> permission.
+                  </CardDescription>
+                </div>
+                {safeHubAuthorized && (
+                  <Button type="button" variant="outline" size="sm" onClick={loadSafeHub} className="rounded-xl text-xs font-bold gap-1.5">
+                    <RefreshCw className={cn("w-3.5 h-3.5", loadingSafeHub && "animate-spin")} />
+                    Refresh
+                  </Button>
+                )}
+              </div>
+            </CardHeader>
+            <CardContent className="p-6">
+              {!safeHubAuthorized ? (
+                <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 text-xs text-amber-800 dark:text-amber-300 flex items-center gap-2">
+                  <Lock className="w-4 h-4 shrink-0" />
+                  <span>Only Super Admins or employees granted explicit <strong>Allow Delete</strong> rights can inspect and archive records here.</span>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  <div className="flex flex-wrap gap-2">
+                    {(
+                      [
+                        ["customers", `Customers (${(safeEntities.customers || []).length})`, "CUSTOMER"],
+                        ["vehicles", `Vehicles (${(safeEntities.vehicles || []).length})`, "VEHICLE"],
+                        ["drivers", `Drivers (${(safeEntities.drivers || []).length})`, "DRIVER"],
+                        ["bilties", `Recent Bilties (${(safeEntities.bilties || []).length})`, "BILTY"],
+                      ] as const
+                    ).map(([k, label]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setSafeEntityTab(k)}
+                        className={cn(
+                          "px-3 py-1.5 rounded-lg text-xs font-bold border",
+                          safeEntityTab === k ? "bg-rose-600 text-white border-rose-600" : "bg-slate-50 text-slate-700"
+                        )}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="border rounded-xl divide-y max-h-72 overflow-y-auto">
+                    {(safeEntities[safeEntityTab] || []).length === 0 ? (
+                      <p className="p-6 text-center text-xs text-slate-400">No active records in this category.</p>
+                    ) : (
+                      (safeEntities[safeEntityTab] || []).map((item: any) => {
+                        const entityType =
+                          safeEntityTab === "customers"
+                            ? "CUSTOMER"
+                            : safeEntityTab === "vehicles"
+                            ? "VEHICLE"
+                            : safeEntityTab === "drivers"
+                            ? "DRIVER"
+                            : "BILTY";
+                        return (
+                          <div key={item.id} className="p-3 flex items-center justify-between text-xs hover:bg-slate-50/70">
+                            <div>
+                              <p className="font-bold text-slate-900 dark:text-white">{item.label}</p>
+                              <p className="text-[11px] text-slate-500">
+                                {item.sublabel}
+                                {item.linkedCount > 0 ? ` • ⚠️ ${item.linkedCount} linked bilty record(s)` : ""}
+                              </p>
+                            </div>
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => setSafeDeleteTarget({ type: entityType, item })}
+                              className="h-8 rounded-lg text-xs font-bold text-rose-600 border-rose-200 hover:bg-rose-50 gap-1"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              Archive / Delete
+                            </Button>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          <Dialog open={!!safeDeleteTarget} onOpenChange={(o) => !safeDeleting && !o && setSafeDeleteTarget(null)}>
+            <DialogContent className="max-w-md rounded-2xl p-6">
+              <DialogHeader>
+                <DialogTitle className="text-base font-black text-rose-600 flex items-center gap-2">
+                  <AlertTriangle className="w-5 h-5" />
+                  Confirm Authorized Safe Archival / Deletion
+                </DialogTitle>
+                <DialogDescription className="text-xs pt-2 space-y-2">
+                  <span className="block font-bold text-slate-900 dark:text-white">
+                    {safeDeleteTarget?.item?.label} ({safeDeleteTarget?.type})
+                  </span>
+                  {(safeDeleteTarget?.item?.linkedCount || 0) > 0 && (
+                    <span className="block p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 font-semibold">
+                      Warning: This account has {safeDeleteTarget?.item?.linkedCount} linked historical bilty record(s). Archiving hides it from active directories while preserving ledger history.
+                    </span>
+                  )}
+                </DialogDescription>
+              </DialogHeader>
+              <DialogFooter className="flex gap-2 justify-end mt-4">
+                <Button type="button" variant="outline" disabled={safeDeleting} onClick={() => setSafeDeleteTarget(null)} className="rounded-xl text-xs font-bold">
+                  Cancel
+                </Button>
+                <Button type="button" disabled={safeDeleting} onClick={handleConfirmSafeDelete} className="bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold gap-1.5">
+                  {safeDeleting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                  Confirm Archive
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
         </TabsContent>
 
         {/* 8. CARGO & GOODS SPECIFICATIONS */}

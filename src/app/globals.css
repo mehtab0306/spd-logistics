@@ -405,6 +405,16 @@
   transform: rotateY(180deg);
 }
 
+@media (hover: hover) and (pointer: fine) {
+  .faq-card:hover .faq-card-inner {
+    transform: rotateY(180deg);
+  }
+}
+
+.faq-card.is-flipped .faq-card-inner {
+  transform: rotateY(180deg);
+}
+
 /* Truck Video Background Overlay */
 .video-overlay-dark {
   background: linear-gradient(
@@ -593,78 +603,77 @@
   will-change: transform;
 }
 
-/* 2. Modern Scroll Reveal Engine (Smooth 2.8s Cinematic Transitions) */
+/* 2. Modern Scroll Reveal Engine (Smooth, Non-Destructive Enhancements) */
 .reveal-init {
-  will-change: transform, opacity, filter;
-  transition: opacity 2.8s cubic-bezier(0.16, 1, 0.3, 1),
-              transform 2.8s cubic-bezier(0.16, 1, 0.3, 1),
-              filter 2.8s cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform, opacity;
+  transition: opacity 1.2s cubic-bezier(0.16, 1, 0.3, 1),
+              transform 1.2s cubic-bezier(0.16, 1, 0.3, 1);
+  opacity: 1; /* Always visible by default */
 }
 
-/* When client JS is active, unrevealed elements take starting position */
+/* Subtle motion hint when client JS is ready, but NEVER blank out content with opacity: 0 */
 .js-reveal-active .reveal-init:not(.revealed) {
-  opacity: 0;
+  opacity: 0.85;
 }
 
 /* 1. Slide from left */
 .js-reveal-active .reveal-left:not(.revealed),
 .js-reveal-active .reveal-slide-left:not(.revealed) {
-  transform: translate3d(-60px, 0, 0);
-  opacity: 0;
+  transform: translate3d(-20px, 0, 0);
+  opacity: 0.85;
 }
 
 /* 2. Slide from right */
 .js-reveal-active .reveal-right:not(.revealed),
 .js-reveal-active .reveal-slide-right:not(.revealed) {
-  transform: translate3d(60px, 0, 0);
-  opacity: 0;
+  transform: translate3d(20px, 0, 0);
+  opacity: 0.85;
 }
 
 /* 3. Slide from bottom */
 .js-reveal-active .reveal-up:not(.revealed),
 .js-reveal-active .reveal-slide-up:not(.revealed) {
-  transform: translate3d(0, 48px, 0);
-  opacity: 0;
+  transform: translate3d(0, 16px, 0);
+  opacity: 0.85;
 }
 
 /* 4. Slide from top */
 .js-reveal-active .reveal-down:not(.revealed),
 .js-reveal-active .reveal-slide-down:not(.revealed) {
-  transform: translate3d(0, -48px, 0);
-  opacity: 0;
+  transform: translate3d(0, -16px, 0);
+  opacity: 0.85;
 }
 
 /* 5. Fade in */
 .js-reveal-active .reveal-fade:not(.revealed) {
-  opacity: 0;
+  opacity: 0.85;
   transform: none;
 }
 
 /* 6. Blur to clear effect */
 .js-reveal-active .reveal-blur:not(.revealed) {
-  filter: blur(10px);
-  transform: translate3d(0, 26px, 0);
-  opacity: 0;
+  transform: translate3d(0, 12px, 0);
+  opacity: 0.85;
 }
 
 /* 7. Zoom in */
 .js-reveal-active .reveal-zoom:not(.revealed),
 .js-reveal-active .reveal-zoom-in:not(.revealed) {
-  transform: scale(0.88) translate3d(0, 16px, 0);
-  opacity: 0;
+  transform: scale(0.96) translate3d(0, 10px, 0);
+  opacity: 0.85;
 }
 
 /* 8. Zoom out */
 .js-reveal-active .reveal-zoom-out:not(.revealed) {
-  transform: scale(1.12);
-  opacity: 0;
+  transform: scale(1.04);
+  opacity: 0.85;
 }
 
 /* When scrolled into viewport */
 .reveal-init.revealed {
   opacity: 1 !important;
   transform: translate3d(0, 0, 0) scale(1) !important;
-  filter: blur(0) !important;
+  filter: none !important;
 }
 
 /* Staggered card delays */

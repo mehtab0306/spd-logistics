@@ -49,6 +49,7 @@ import { TripleImageAttachment } from "@/components/shared/triple-image-attachme
 import { HybridCombobox } from "@/components/ui/hybrid-combobox";
 import { toast } from "sonner";
 import { supabase, isSupabaseConfigured, safeUpsertCustomer, generateUUID, withTimeout } from "@/lib/supabase";
+import { calculateConsignmentFinancials } from "@/lib/accounting-math";
 
 interface BiltyCargoItem {
   detail: string;
@@ -75,6 +76,8 @@ export default function EditBiltyPage() {
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
+  const [loadedTaxRate, setLoadedTaxRate] = useState<number>(0);
+  const [loadedIncomeTaxRate, setLoadedIncomeTaxRate] = useState<number>(0);
 
   const [customers, setCustomers] = useState<any[]>([]);
   const [drivers, setDrivers] = useState<any[]>([]);
@@ -203,19 +206,22 @@ export default function EditBiltyPage() {
   const fetchBilty = async () => {
     try {
       const target = biltyId.toUpperCase();
-      let found: any = getStoredBilties().find(
-        (b: any) =>
-          b &&
-          (String(b.id || "").toUpperCase() === target ||
-            String(b.biltyNumber || "").toUpperCase() === target ||
-            String(b.trackingId || "").toUpperCase() === target)
-      );
+      let found: any = null;
+
+      try {
+        const res = await fetch(`/api/admin/bilty/${encodeURIComponent(biltyId)}`, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          found = data.data || data.consignment || data;
+        }
+      } catch {}
+
       if (!found && isSupabaseConfigured) {
         try {
           const { data: sbRow } = await supabase
             .from("bilties")
             .select("*")
-            .or(`bilty_number.eq.${biltyId},id.eq.${biltyId}`)
+            .or(`bilty_number.eq.${biltyId}`)
             .maybeSingle();
 
           if (sbRow) {
@@ -246,11 +252,13 @@ export default function EditBiltyPage() {
       }
 
       if (!found) {
-        const res = await fetch(`/api/admin/bilty/${encodeURIComponent(biltyId)}`);
-        if (res.ok) {
-          const data = await res.json();
-          found = data.data || data.consignment || data;
-        }
+        found = getStoredBilties().find(
+          (b: any) =>
+            b &&
+            (String(b.id || "").toUpperCase() === target ||
+              String(b.biltyNumber || "").toUpperCase() === target ||
+              String(b.trackingId || "").toUpperCase() === target)
+        );
       }
 
       if (found) {
@@ -301,6 +309,9 @@ export default function EditBiltyPage() {
           biltyPhoto: found.biltyPhoto || (found.photos?.[1] || ""),
           weightSlipPhoto: found.weightSlipPhoto || (found.photos?.[2] || ""),
         });
+
+        setLoadedTaxRate(Number(found.salesTaxRate) || 0);
+        setLoadedIncomeTaxRate(Number(found.incomeTaxRate) || 0);
 
         if (Array.isArray(found.items) && found.items.length > 0) {
           setItems(found.items);
@@ -547,10 +558,19 @@ export default function EditBiltyPage() {
   const discountNum = parseFloat(formData.discount) || 0;
   const paidNum = parseFloat(formData.paidAmount) || 0;
 
-  const subTotal = Math.max(0, baseFreightNum + totalAdditionalCharges - discountNum);
-  const salesTax15Pct = Math.round(subTotal * 0.15);
-  const totalAmount = subTotal + salesTax15Pct;
-  const remainingBalance = totalAmount - paidNum;
+  const editFinancials = calculateConsignmentFinancials({
+    freight: baseFreightNum,
+    additionalCharges: totalAdditionalCharges,
+    discount: discountNum,
+    salesTaxRate: Number(loadedTaxRate) || 0,
+    incomeTaxRate: Number(loadedIncomeTaxRate) || 0,
+    paidAmount: paidNum,
+  });
+
+  const subTotal = editFinancials.subTotal;
+  const salesTax15Pct = editFinancials.salesTaxAmount;
+  const totalAmount = editFinancials.grandTotal;
+  const remainingBalance = editFinancials.remainingBalance;
 
   const totalQuantity = items.reduce((sum, i) => sum + (parseInt(String(i.quantity)) || 1), 0);
   const totalWeight = items.reduce((sum, i) => sum + (parseFloat(String(i.weight)) || 0), 0);
@@ -730,99 +750,25 @@ export default function EditBiltyPage() {
         updatedAt: timestamp,
       };
 
-      // 1. Enforce Cloud Database Persistence
-      let updatedSuccessfully = false;
-      let lastErrorMessage = "";
-
-      if (isSupabaseConfigured) {
-        try {
-          const biltyPayload: Record<string, any> = {
-            bilty_number: (updatedRecord.biltyNumber || biltyId).trim(),
-            booking_date: updatedRecord.bookingDate,
-            sender_name: (updatedRecord.senderName || "Walk-in Shipper").trim(),
-            sender_phone: updatedRecord.senderPhone || null,
-            receiver_name: (updatedRecord.receiverName || "Consignee").trim(),
-            receiver_phone: updatedRecord.receiverPhone || null,
-            origin_station: (updatedRecord.origin || "Karachi").trim(),
-            destination_station: (updatedRecord.destination || "Lahore").trim(),
-            total_packages: Number(updatedRecord.packagesCount) || 1,
-            actual_weight: Number(updatedRecord.weight) || 0,
-            charged_weight: Number(updatedRecord.weight) || 0,
-            freight_amount: Number(updatedRecord.totalFreight) || 0,
-            advance_paid: Number(updatedRecord.paidAmount) || 0,
-            remaining_balance: Math.max(0, (Number(updatedRecord.totalFreight) || 0) - (Number(updatedRecord.paidAmount) || 0)),
-            status: updatedRecord.shipmentStatus || "Booked",
-            payment_mode: updatedRecord.paymentMode || "TO-PAY",
-          };
-
-          // Try update first by bilty_number
-          let { error: sbErr } = await withTimeout(
-            supabase
-              .from("bilties")
-              .update(biltyPayload)
-              .eq("bilty_number", updatedRecord.biltyNumber || biltyId),
-            5000
-          ).catch((e) => ({ error: e }));
-
-          // If not found or error, try upsert
-          if (sbErr) {
-            const withId = { ...biltyPayload, id: String(updatedRecord.id || biltyId) };
-            const upsertRes: any = await withTimeout(
-              supabase.from("bilties").upsert([withId]),
-              5000
-            ).catch((e) => ({ error: e }));
-            sbErr = upsertRes?.error;
-          }
-
-          if (!sbErr) {
-            updatedSuccessfully = true;
-            saveStoredBilty(updatedRecord);
-            // Background sync to server API
-            fetch(`/api/admin/bilty/${biltyId}`, {
-              method: "PUT",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(updatedRecord),
-            }).catch(() => {});
-          } else {
-            console.warn("Direct Supabase bilty update notice, initiating server fallback:", sbErr);
-          }
-        } catch (sbEx: any) {
-          console.warn("Direct Supabase bilty update exception, initiating server fallback:", sbEx);
-        }
+      const res = await fetch(`/api/admin/bilty/${encodeURIComponent(biltyId)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(updatedRecord),
+      });
+      const apiJson = await res.json().catch(() => null);
+      if (!res.ok || !apiJson?.success) {
+        throw new Error(apiJson?.error || "Failed to update Bilty in cloud database.");
       }
 
-      // 2. Resilient Server API Fallback
-      if (!updatedSuccessfully) {
-        try {
-          const apiRes = await fetch(`/api/admin/bilty/${biltyId}`, {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(updatedRecord),
-          });
-          const apiJson = await apiRes.json().catch(() => null);
-          if (apiRes.ok && apiJson?.success) {
-            updatedSuccessfully = true;
-            saveStoredBilty(updatedRecord);
-          } else {
-            lastErrorMessage = apiJson?.error || "Server could not update bilty.";
-          }
-        } catch (apiErr: any) {
-          lastErrorMessage = apiErr?.message || "Server connection error";
-        }
-      }
+      const persisted = apiJson.data || updatedRecord;
+      saveStoredBilty(persisted);
 
-      if (!updatedSuccessfully) {
-        throw new Error(
-          lastErrorMessage || "Failed to update Bilty in database. Please check connection."
-        );
-      }
-
-      const successMsg = `Bilty [${updatedRecord.biltyNumber || biltyId}] saved successfully with all cargo particulars.`;
+      const successMsg = `Bilty [${persisted.biltyNumber || biltyId}] saved successfully with all cargo particulars.`;
       setSuccessMessage(successMsg);
       toast.success(successMsg);
       setTimeout(() => {
-        router.push(`/admin/bilty/${biltyId}`);
-      }, 700);
+        router.push(`/admin/bilty/${encodeURIComponent(persisted.id || biltyId)}`);
+      }, 600);
     } catch (err: any) {
       console.error("[EditBilty] Error:", err);
       const msg = err.message || "Failed to update Bilty";

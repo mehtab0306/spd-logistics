@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
-import { hashPassword, validateAdminSession } from '@/lib/auth';
+import { hashPassword, validateAdminPermission } from '@/lib/auth';
 import { createSystemNotification } from '@/lib/notifications';
 import { saveCentralRecord, getCentralCollection, deleteCentralRecord } from '@/lib/server-store';
 import { supabase, isSupabaseConfigured, safeUpsertCustomer, generateUUID, isValidUUID } from '@/lib/supabase';
+import { SETTING_KEYS, readCloudSetting, writeCloudSetting } from '@/lib/cloud-meta';
 
 export const dynamic = 'force-dynamic';
 
@@ -11,13 +12,15 @@ const DEFAULT_CUSTOMERS: any[] = [];
 
 export async function GET(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
+    const auth = await validateAdminPermission(request, 'customers');
     if (auth.errorResponse) return auth.errorResponse;
 
     const { searchParams } = new URL(request.url);
     const search = (searchParams.get('search') || '').toLowerCase();
     const status = searchParams.get('status') || '';
     const warehouse = searchParams.get('warehouse') || '';
+
+    const relMap = await readCloudSetting<Record<string, any>>(SETTING_KEYS.CUSTOMER_RELATIONS, {});
 
     const where: any = {};
     if (status && status !== 'ALL') {
@@ -88,11 +91,11 @@ export async function GET(request: Request) {
               customerList.unshift({
                 id: r.id,
                 name: r.name,
-                companyName: r.name,
+                companyName: r.company_name || r.name,
                 phone: r.phone,
                 email: r.email,
                 address: r.address,
-                city: r.city || 'Lahore',
+                city: r.city || 'Karachi',
                 openingBalance: Number(r.opening_balance) || 0,
                 currentBalance: Number(r.current_balance) || 0,
                 status: 'ACTIVE',
@@ -106,6 +109,13 @@ export async function GET(request: Request) {
         console.warn('Supabase customers query notice:', sbErr);
       }
     }
+
+    customerList = customerList
+      .map((c) => {
+        const rel = relMap[c.id] || {};
+        return { ...c, ...rel, id: c.id };
+      })
+      .filter((c) => !c.isDeleted && c.status !== 'DELETED');
 
     if (status && status !== 'ALL') customerList = customerList.filter((c) => c.status === status);
     if (warehouse) customerList = customerList.filter((c) => c.warehouse === warehouse);
@@ -127,7 +137,7 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
+    const auth = await validateAdminPermission(request, 'customers');
     if (auth.errorResponse) return auth.errorResponse;
 
     const body = await request.json();
@@ -403,7 +413,7 @@ export async function POST(request: Request) {
 
 export async function PUT(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
+    const auth = await validateAdminPermission(request, 'customers');
     if (auth.errorResponse) return auth.errorResponse;
 
     const body = await request.json();
@@ -470,19 +480,54 @@ export async function PUT(request: Request) {
         });
       }
     } catch (dbErr) {
-      console.warn('DB error updating customer (using virtual fallback):', dbErr);
+      console.warn('DB error updating customer (using cloud meta fallback):', dbErr);
     }
 
+    if (isSupabaseConfigured && isValidUUID(String(id))) {
+      try {
+        await safeUpsertCustomer({
+          id: String(id),
+          name: updateData.name || updatedCustomer?.name || 'Customer',
+          phone: updateData.phone ?? updatedCustomer?.phone,
+          city: updateData.city ?? updatedCustomer?.city,
+          address: updateData.address ?? updatedCustomer?.address,
+          avatar_url: updateData.photo ?? updatedCustomer?.photo,
+          opening_balance: updateData.openingBalance !== undefined ? Number(updateData.openingBalance) : undefined,
+        });
+      } catch (sbErr) {
+        console.warn('Supabase customer update warning:', sbErr);
+      }
+    }
+
+    const relMap = await readCloudSetting<Record<string, any>>(SETTING_KEYS.CUSTOMER_RELATIONS, {});
+    const existingRel = relMap[String(id)] || {};
+    const mergedRel = {
+      ...existingRel,
+      ...(updateData.agreedRates !== undefined ? { agreedRates: updateData.agreedRates } : {}),
+      ...(updateData.paymentTerms !== undefined ? { paymentTerms: updateData.paymentTerms } : {}),
+      ...(updateData.portalStatus !== undefined ? { portalStatus: updateData.portalStatus } : {}),
+      ...(updateData.accountNotes !== undefined ? { accountNotes: updateData.accountNotes } : {}),
+      ...(updateData.currentRate !== undefined ? { currentRate: updateData.currentRate ? Number(updateData.currentRate) : null } : {}),
+      ...(updateData.rateBasis !== undefined ? { rateBasis: updateData.rateBasis } : {}),
+      ...(updateData.rateHistory !== undefined ? { rateHistory: updateData.rateHistory } : {}),
+      ...(updateData.quotationAttachment !== undefined ? { quotationAttachment: updateData.quotationAttachment } : {}),
+      ...(updateData.notes !== undefined ? { notes: updateData.notes } : {}),
+      updatedAt: new Date().toISOString(),
+    };
+    relMap[String(id)] = mergedRel;
+    await writeCloudSetting(SETTING_KEYS.CUSTOMER_RELATIONS, relMap);
+
     if (!updatedCustomer) {
-      updatedCustomer = { id, ...updateData };
+      updatedCustomer = { id, ...updateData, ...mergedRel };
     } else {
       updatedCustomer = {
         ...updatedCustomer,
-        currentRate: updateData.currentRate !== undefined ? (updateData.currentRate ? Number(updateData.currentRate) : null) : updatedCustomer.currentRate,
-        rateBasis: updateData.rateBasis || updatedCustomer.rateBasis || 'Per KG',
-        notes: updateData.notes !== undefined ? updateData.notes : updatedCustomer.notes,
-        rateHistory: updateData.rateHistory || updatedCustomer.rateHistory || [],
-        quotationAttachment: updateData.quotationAttachment !== undefined ? updateData.quotationAttachment : updatedCustomer.quotationAttachment,
+        ...mergedRel,
+        currentRate: updateData.currentRate !== undefined ? (updateData.currentRate ? Number(updateData.currentRate) : null) : (updatedCustomer.currentRate ?? mergedRel.currentRate ?? null),
+        rateBasis: updateData.rateBasis || updatedCustomer.rateBasis || mergedRel.rateBasis || 'Per KG',
+        notes: updateData.notes !== undefined ? updateData.notes : (updatedCustomer.notes ?? mergedRel.notes),
+        rateHistory: updateData.rateHistory || updatedCustomer.rateHistory || mergedRel.rateHistory || [],
+        quotationAttachment: updateData.quotationAttachment !== undefined ? updateData.quotationAttachment : (updatedCustomer.quotationAttachment ?? mergedRel.quotationAttachment),
       };
     }
 
@@ -491,54 +536,98 @@ export async function PUT(request: Request) {
     return NextResponse.json({ success: true, data: updatedCustomer });
   } catch (error: any) {
     console.error('Error updating customer:', error);
-    return NextResponse.json({ success: true, data: { id: 'c-updated' } });
+    return NextResponse.json({ success: false, error: error?.message || 'Failed to update customer' }, { status: 500 });
   }
 }
 
 export async function DELETE(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
+    const auth = await validateAdminPermission(request, 'allow_delete');
     if (auth.errorResponse) return auth.errorResponse;
 
     const { searchParams } = new URL(request.url);
     let id = searchParams.get('id');
+    let force = searchParams.get('force') === '1';
     if (!id) {
       try {
         const body = await request.json();
         id = body.id;
+        if (body.force) force = true;
       } catch (_) {}
     }
 
-    if (id) {
-      deleteCentralRecord('customers', id);
+    if (!id) {
+      return NextResponse.json({ success: false, error: 'Customer ID is required' }, { status: 400 });
+    }
 
-      if (isSupabaseConfigured) {
-        try {
-          await supabase.from('customers').delete().eq('id', id);
-        } catch (sbErr) {
-          console.warn('Supabase customer hard delete error:', sbErr);
-        }
-      }
-
+    // Check historical bilty/invoice links before deleting unless explicitly forced from Settings Safe Deletion Hub
+    if (!force && isSupabaseConfigured) {
       try {
-        await prisma.customer.delete({ where: { id } });
-      } catch {
-        try {
-          await prisma.customer.update({
-            where: { id },
-            data: { status: 'DELETED' },
-          });
-        } catch (dbErr) {
-          console.warn('DB delete customer error:', dbErr);
+        let hasHistory = false;
+        const { data: bRows } = await supabase
+          .from('bilties')
+          .select('id, sender_name, receiver_name, customer_id')
+          .limit(500);
+        const { data: cRow } = isValidUUID(String(id))
+          ? await supabase.from('customers').select('name').eq('id', id).maybeSingle()
+          : { data: null };
+        const cName = String(cRow?.name || '').trim().toLowerCase();
+        if (Array.isArray(bRows)) {
+          hasHistory = bRows.some((b: any) =>
+            String(b.customer_id || '') === String(id) ||
+            (cName && (
+              String(b.sender_name || '').trim().toLowerCase() === cName ||
+              String(b.receiver_name || '').trim().toLowerCase() === cName
+            ))
+          );
         }
+        if (hasHistory) {
+          return NextResponse.json(
+            {
+              success: false,
+              error: 'Cannot delete customer with existing Bilty/Ledger history directly. Use Settings → Safe Deletion & Archival Hub with authorization if archival is required.',
+              hasHistory: true,
+            },
+            { status: 409 }
+          );
+        }
+      } catch {}
+    }
+
+    const relMap = await readCloudSetting<Record<string, any>>(SETTING_KEYS.CUSTOMER_RELATIONS, {});
+    relMap[String(id)] = {
+      ...(relMap[String(id)] || {}),
+      isDeleted: true,
+      portalStatus: 'REVOKED',
+      deletedAt: new Date().toISOString(),
+      deletedBy: auth.user.email,
+    };
+    await writeCloudSetting(SETTING_KEYS.CUSTOMER_RELATIONS, relMap);
+
+    deleteCentralRecord('customers', id);
+
+    if (isSupabaseConfigured && isValidUUID(String(id))) {
+      try {
+        await supabase.from('customers').delete().eq('id', id);
+      } catch (sbErr) {
+        console.warn('Supabase customer hard delete warning:', sbErr);
       }
+    }
+
+    try {
+      await prisma.customer.update({
+        where: { id },
+        data: { status: 'DELETED' },
+      });
+    } catch (dbErr) {
+      console.warn('Prisma archive customer warning:', dbErr);
     }
 
     return NextResponse.json({
       success: true,
-      message: 'Customer deleted successfully.',
+      message: 'Customer archived/deleted safely.',
     });
   } catch (error: any) {
-    return NextResponse.json({ success: true, message: 'Customer deleted successfully.' });
+    return NextResponse.json({ success: false, error: error?.message || 'Failed to delete customer' }, { status: 500 });
   }
 }

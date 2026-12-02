@@ -93,12 +93,23 @@ export default function RootLayout({
                 console.log('[SPD PWA] Global beforeinstallprompt captured.');
               });
               if ('serviceWorker' in navigator) {
-                if (document.readyState === 'complete') {
-                  navigator.serviceWorker.register('/sw.js');
-                } else {
-                  window.addEventListener('load', function() {
-                    navigator.serviceWorker.register('/sw.js');
+                if (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1') {
+                  navigator.serviceWorker.getRegistrations().then(function(registrations) {
+                    for (var r of registrations) { r.unregister(); }
                   });
+                  if ('caches' in window) {
+                    caches.keys().then(function(names) {
+                      for (var name of names) { caches.delete(name); }
+                    });
+                  }
+                } else {
+                  if (document.readyState === 'complete') {
+                    navigator.serviceWorker.register('/sw.js');
+                  } else {
+                    window.addEventListener('load', function() {
+                      navigator.serviceWorker.register('/sw.js');
+                    });
+                  }
                 }
               }
             `,

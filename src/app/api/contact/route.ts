@@ -136,8 +136,8 @@ export async function POST(req: Request) {
                     SUPER PAK DATA WALE GOODS TRANSPORT CO.
                   </p>
                   <p style="margin: 4px 0 10px 0; font-size: 11px; color: #64748b;">
-                    Karachi Hawksbay Terminal • Lahore Saggian Bypass Hub<br>
-                    Official Portal Inbox: spdgoodstransport@gmail.com
+                    Karachi Hawksbay Terminal • Lahore Hub<br>
+                    Official Portal Inbox: superpakdatawale@gmail.com
                   </p>
                   <div style="border-top: 1px dashed #cbd5e1; padding-top: 8px; font-size: 11px; color: #475569;">
                     Designed &amp; Developed by 
@@ -158,7 +158,7 @@ export async function POST(req: Request) {
 
     await transporter.sendMail({
       from: `"SPD Logistics" <spdgoodstransport@gmail.com>`,
-      to: 'spdgoodstransport@gmail.com',
+      to: 'superpakdatawale@gmail.com, spdgoodstransport@gmail.com',
       replyTo: email !== 'Not Provided' && email.includes('@') ? email : undefined,
       subject: subject,
       html: htmlEmail

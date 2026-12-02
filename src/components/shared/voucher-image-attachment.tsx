@@ -4,6 +4,7 @@ import React, { useRef, useState } from "react";
 import { UploadCloud, X, Eye, FileText, Image as ImageIcon } from "lucide-react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { compressImageFile } from "@/lib/accounting-math";
 
 interface VoucherImageAttachmentProps {
   image?: string;
@@ -26,8 +27,9 @@ export function VoucherImageAttachment({
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const handleFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
 
     if (!file.type.startsWith("image/")) {
@@ -35,15 +37,14 @@ export function VoucherImageAttachment({
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const result = event.target?.result as string;
-      if (result) {
-        onChange(result);
+    try {
+      const compressed = await compressImageFile(file, 1024, 0.72);
+      if (compressed) {
+        onChange(compressed);
       }
-    };
-    reader.readAsDataURL(file);
-    e.target.value = "";
+    } catch {
+      alert("Failed to process image. Please try another file.");
+    }
   };
 
   const handleRemove = (e: React.MouseEvent) => {

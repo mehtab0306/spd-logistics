@@ -1,74 +1,91 @@
 import { NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
-import { hashPassword, validateAdminSession } from '@/lib/auth';
-import { createSystemNotification } from '@/lib/notifications';
+import { hashPassword, validateAdminPermission } from '@/lib/auth';
 import { supabase, isSupabaseConfigured, safeUpsertDriver, generateUUID, isValidUUID } from '@/lib/supabase';
+import { SETTING_KEYS, readCloudSetting, writeCloudSetting } from '@/lib/cloud-meta';
 
 export const dynamic = 'force-dynamic';
 
-const DEFAULT_DRIVERS: any[] = [];
-
 export async function GET(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
+    const auth = await validateAdminPermission(request, 'drivers');
     if (auth.errorResponse) return auth.errorResponse;
 
     const { searchParams } = new URL(request.url);
-    const search = (searchParams.get('search') || '').toLowerCase();
-    const status = searchParams.get('status') || '';
+    const search = (searchParams.get('search') || '').trim().toLowerCase();
+    const status = (searchParams.get('status') || '').trim();
 
-    const where: any = {};
-    if (status && status !== 'ALL') {
-      where.status = status;
-    } else if (!status) {
-      where.status = { not: 'DELETED' };
-    }
-    if (search) {
-      where.OR = [
-        { name: { contains: search } },
-        { phone: { contains: search } },
-        { contact: { contains: search } },
-        { cnic: { contains: search } },
-        { licenseNumber: { contains: search } },
-        { vehicleNumber: { contains: search } },
-      ];
+    const [driverMetaMap, driverLedgerMap, challanMetaMap] = await Promise.all([
+      readCloudSetting<Record<string, any>>(SETTING_KEYS.DRIVER_META, {}),
+      readCloudSetting<Record<string, any[]>>(SETTING_KEYS.DRIVER_LEDGER, {}),
+      readCloudSetting<Record<string, any>>(SETTING_KEYS.CHALLAN_META, {}),
+    ]);
+
+    const tripCounts = new Map<string, number>();
+    for (const c of Object.values(challanMetaMap)) {
+      if (c && !c.isDeleted) {
+        const key = c.driverId || String(c.driverName || '').trim().toLowerCase();
+        if (key) tripCounts.set(key, (tripCounts.get(key) || 0) + 1);
+      }
     }
 
-    let drivers: any[] = [];
+    const driverList: any[] = [];
+    const seenIds = new Set<string>();
+
+    const pushMerged = (raw: any) => {
+      const dId = String(raw.id || '');
+      if (!dId || seenIds.has(dId)) return;
+      const meta = driverMetaMap[dId] || {};
+      if (meta.isDeleted || raw.status === 'DELETED') return;
+
+      const ledgerEntries = Array.isArray(driverLedgerMap[dId]) ? driverLedgerMap[dId] : [];
+      const ledgerBalance = ledgerEntries.reduce(
+        (sum: number, e: any) => sum + ((Number(e.credit) || 0) - (Number(e.debit) || 0)),
+        0
+      );
+      const nameKey = String(raw.name || meta.name || '').trim().toLowerCase();
+      const chakarCount =
+        (tripCounts.get(dId) || 0) ||
+        (nameKey ? tripCounts.get(nameKey) || 0 : 0) ||
+        Number(raw._count?.consignments || 0);
+
+      driverList.push({
+        ...raw,
+        ...meta,
+        id: dId,
+        name: raw.name || meta.name || 'Unnamed Driver',
+        phone: raw.phone || meta.phone || '',
+        contact: raw.contact || raw.phone || meta.phone || '',
+        cnic: raw.cnic || meta.cnic || '',
+        licenseNumber: raw.licenseNumber || raw.license_number || meta.licenseNumber || '',
+        vehicleNumber: raw.vehicleNumber || raw.vehicle_number || meta.vehicleNumber || '',
+        status: meta.status || raw.status || 'AVAILABLE',
+        photo: meta.photo || raw.photo || raw.avatar_url || null,
+        tripCount: chakarCount,
+        ledgerEntriesCount: ledgerEntries.length,
+        ledgerBalance,
+        createdAt: raw.createdAt || raw.created_at || meta.createdAt || new Date().toISOString(),
+      });
+      seenIds.add(dId);
+    };
+
     try {
-      drivers = await prisma.driver.findMany({
-        where,
+      const pDrivers = await prisma.driver.findMany({
+        where: { status: { not: 'DELETED' } },
         include: {
-          user: {
-            select: { id: true, email: true, status: true, lastLoginAt: true },
-          },
+          user: { select: { id: true, email: true, status: true, lastLoginAt: true } },
           vehicles: true,
           consignments: {
             take: 5,
             orderBy: { date: 'desc' },
-            select: {
-              id: true,
-              biltyNumber: true,
-              shipmentStatus: true,
-              origin: true,
-              destination: true,
-              date: true,
-            },
+            select: { id: true, biltyNumber: true, shipmentStatus: true, origin: true, destination: true, date: true },
           },
-          _count: {
-            select: {
-              consignments: true,
-            },
-          },
+          _count: { select: { consignments: true } },
         },
         orderBy: { createdAt: 'desc' },
       });
-    } catch (dbErr) {
-      console.warn('DB error fetching drivers (using fallback):', dbErr);
-    }
-
-    let driverList = (drivers && drivers.length > 0) ? [...drivers] : [...DEFAULT_DRIVERS];
-    const existingIds = new Set(driverList.map((d: any) => d.id));
+      for (const r of pDrivers) pushMerged(r);
+    } catch {}
 
     if (isSupabaseConfigured) {
       try {
@@ -76,60 +93,47 @@ export async function GET(request: Request) {
           .from('drivers')
           .select('*')
           .order('created_at', { ascending: false });
-        if (Array.isArray(sbDrivers) && sbDrivers.length > 0) {
-          for (const r of sbDrivers) {
-            const dId = String(r.id || '');
-            if (dId && !existingIds.has(dId)) {
-              driverList.unshift({
-                id: r.id,
-                name: r.name,
-                phone: r.phone,
-                contact: r.phone,
-                cnic: r.cnic,
-                licenseNumber: r.license_number,
-                vehicleNumber: r.vehicle_number,
-                status: r.status || 'AVAILABLE',
-                photo: r.avatar_url,
-                createdAt: r.created_at,
-              });
-              existingIds.add(dId);
-            }
-          }
+        if (Array.isArray(sbDrivers)) {
+          for (const r of sbDrivers) pushMerged(r);
         }
       } catch (sbErr) {
         console.warn('Supabase drivers query notice:', sbErr);
       }
     }
 
-    if (!driverList || driverList.length === 0) {
-      let filtered = [...DEFAULT_DRIVERS];
-      if (status && status !== 'ALL') filtered = filtered.filter((d) => d.status === status);
-      if (search) {
-        filtered = filtered.filter(
-          (d) =>
-            d.name.toLowerCase().includes(search) ||
-            d.phone.toLowerCase().includes(search) ||
-            d.licenseNumber.toLowerCase().includes(search) ||
-            (d.vehicleNumber && d.vehicleNumber.toLowerCase().includes(search))
-        );
+    for (const [k, m] of Object.entries(driverMetaMap)) {
+      if (m && !m.isDeleted && !seenIds.has(k)) {
+        pushMerged({ id: k, ...m });
       }
-      return NextResponse.json({ success: true, data: filtered });
     }
 
-    return NextResponse.json({ success: true, data: driverList });
+    let result = driverList;
+    if (status && status !== 'ALL') {
+      result = result.filter((d) => String(d.status || '').toUpperCase() === status.toUpperCase());
+    }
+    if (search) {
+      result = result.filter((d) =>
+        [d.name, d.phone, d.cnic, d.licenseNumber, d.vehicleNumber, d.driverRank, d.employmentType]
+          .filter(Boolean)
+          .some((f) => String(f).toLowerCase().includes(search))
+      );
+    }
+
+    return NextResponse.json({ success: true, data: result });
   } catch (error: any) {
     console.error('Error fetching drivers:', error);
-    return NextResponse.json({ success: true, data: DEFAULT_DRIVERS });
+    return NextResponse.json({ success: false, error: error.message || 'Failed to fetch drivers', data: [] }, { status: 500 });
   }
 }
 
 export async function POST(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
+    const auth = await validateAdminPermission(request, 'drivers');
     if (auth.errorResponse) return auth.errorResponse;
 
     const body = await request.json();
     const {
+      id: bodyId,
       name,
       phone,
       email,
@@ -137,6 +141,18 @@ export async function POST(request: Request) {
       cnic,
       licenseNumber,
       licenseExpiry,
+      licenseTypes = [],
+      drivenVehicleTypes = [],
+      experienceYears,
+      driverRank = 'Senior Driver',
+      joiningDate,
+      employmentType = 'Permanent',
+      cnicFrontPhoto,
+      cnicBackPhoto,
+      licenseFrontPhoto,
+      licenseBackPhoto,
+      salary,
+      salaryBasis = 'Monthly Salary',
       address,
       emergencyContact,
       assignedVehicleId,
@@ -147,48 +163,41 @@ export async function POST(request: Request) {
     } = body;
 
     if (!name || !String(name).trim()) {
-      return NextResponse.json(
-        { success: false, error: 'Driver name is required' },
-        { status: 400 }
-      );
+      return NextResponse.json({ success: false, error: 'Driver name is required' }, { status: 400 });
     }
 
     const cleanPhone = phone ? String(phone).trim() : null;
     const cleanPhoneDigits = cleanPhone ? cleanPhone.replace(/[^0-9]/g, '') : '';
-    const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-    const driverEmail = (email?.trim() || (cleanPhoneDigits ? `driver.${cleanPhoneDigits}@spdlogistics.com` : `driver.${Date.now().toString().slice(-6)}${randomSuffix}@spdlogistics.com`)).toLowerCase();
+    const driverEmail = (
+      email?.trim() ||
+      (cleanPhoneDigits
+        ? `driver.${cleanPhoneDigits}@spdlogistics.com`
+        : `driver.${Date.now().toString().slice(-6)}${Math.floor(100 + Math.random() * 900)}@spdlogistics.com`)
+    ).toLowerCase();
 
+    let driverId = bodyId && isValidUUID(bodyId) ? bodyId : generateUUID();
     let result: any = null;
+
     try {
-      const existing = await prisma.user.findUnique({ where: { email: driverEmail } });
-      if (existing) {
-        return NextResponse.json(
-          { success: false, error: `Email/Account "${driverEmail}" already exists` },
-          { status: 400 }
-        );
-      }
-
       const hashedPassword = await hashPassword(password);
-
       result = await prisma.$transaction(async (tx) => {
         const user = await tx.user.create({
           data: {
             email: driverEmail,
             password: hashedPassword,
-            name,
-            phone,
+            name: String(name).trim(),
+            phone: cleanPhone,
             role: 'DRIVER',
             avatar: photo || null,
             status: status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
           },
         });
-
         const driver = await tx.driver.create({
           data: {
             userId: user.id,
-            name,
-            phone,
-            contact: phone,
+            name: String(name).trim(),
+            phone: cleanPhone,
+            contact: cleanPhone,
             cnic: cnic || null,
             licenseNumber: licenseNumber || null,
             licenseExpiry: licenseExpiry ? new Date(licenseExpiry) : null,
@@ -201,99 +210,77 @@ export async function POST(request: Request) {
             notes: notes || null,
           },
         });
-
-        if (assignedVehicleId) {
-          await tx.vehicle.update({
-            where: { id: assignedVehicleId },
-            data: { driverId: driver.id },
-          }).catch(() => {});
-        }
-
+        driverId = driver.id;
         return { driver, user };
       });
-    } catch (dbErr) {
-      console.warn('DB error creating driver (using virtual return):', dbErr);
-    }
+    } catch {}
 
-    const targetDrvId = (body.id && isValidUUID(body.id)) ? body.id : generateUUID();
-
-    if (!result) {
-      const mockDriver = {
-        id: targetDrvId,
-        name: String(name).trim(),
-        phone: cleanPhone,
-        contact: cleanPhone,
-        cnic: cnic?.trim() || null,
-        licenseNumber: licenseNumber?.trim() || null,
-        vehicleNumber: vehicleNumber?.trim() || null,
-        status: status || 'AVAILABLE',
-        address: address?.trim() || null,
-        notes: notes?.trim() || null,
-        user: { id: generateUUID(), email: driverEmail, status: 'ACTIVE' },
-        vehicles: vehicleNumber ? [{ id: generateUUID(), vehicleNumber: String(vehicleNumber).trim() }] : [],
-        consignments: [],
-        _count: { consignments: 0 },
-        createdAt: new Date().toISOString(),
-      };
-      result = { driver: mockDriver, user: mockDriver.user };
-    }
-
-    if (isSupabaseConfigured && result?.driver) {
+    if (isSupabaseConfigured) {
       try {
-        const syncId = (body.id && isValidUUID(body.id))
-          ? body.id
-          : (result?.driver?.id && isValidUUID(result.driver.id))
-          ? String(result.driver.id)
-          : targetDrvId;
-
-        const { data: existingDrv } = await supabase
-          .from('drivers')
-          .select('id, name')
-          .eq('id', syncId)
-          .maybeSingle();
-
-        const driverPayload = {
-          id: syncId,
-          name: String(result.driver.name || name).trim(),
+        const { data: sbRes } = await safeUpsertDriver({
+          id: driverId,
+          name: String(name).trim(),
           phone: cleanPhone,
           cnic: cnic?.trim() || null,
           license_number: licenseNumber?.trim() || null,
           vehicle_number: vehicleNumber?.trim() || null,
-          status: status || result.driver.status || 'Active',
-          avatar_url: photo || result.driver.photo || null,
-        };
-
-        if (existingDrv) {
-          const { id: _, ...updateFields } = driverPayload;
-          await supabase.from('drivers').update(updateFields).eq('id', existingDrv.id);
-        } else {
-          await safeUpsertDriver(driverPayload);
-        }
+          status: status || 'AVAILABLE',
+          avatar_url: photo || null,
+        });
+        if (sbRes?.id) driverId = sbRes.id;
       } catch (sbErr) {
         console.warn('Supabase driver upsert notice:', sbErr);
       }
     }
 
-    return NextResponse.json({ success: true, data: result });
-  } catch (error: any) {
-    console.error('Error creating driver:', error);
+    const driverMetaMap = await readCloudSetting<Record<string, any>>(SETTING_KEYS.DRIVER_META, {});
+    const metaEntry = {
+      id: driverId,
+      name: String(name).trim(),
+      phone: cleanPhone || '',
+      cnic: cnic?.trim() || '',
+      licenseNumber: licenseNumber?.trim() || '',
+      licenseExpiry: licenseExpiry || '',
+      licenseTypes: Array.isArray(licenseTypes) ? licenseTypes : [],
+      drivenVehicleTypes: Array.isArray(drivenVehicleTypes) ? drivenVehicleTypes : [],
+      experienceYears: experienceYears || '',
+      driverRank,
+      joiningDate: joiningDate || '',
+      employmentType,
+      cnicFrontPhoto: cnicFrontPhoto || '',
+      cnicBackPhoto: cnicBackPhoto || '',
+      licenseFrontPhoto: licenseFrontPhoto || '',
+      licenseBackPhoto: licenseBackPhoto || '',
+      salary: salary || '',
+      salaryBasis,
+      address: address?.trim() || '',
+      emergencyContact: emergencyContact?.trim() || '',
+      vehicleNumber: vehicleNumber?.trim() || '',
+      assignedVehicleId: assignedVehicleId || null,
+      status: status || 'AVAILABLE',
+      photo: photo || '',
+      notes: notes?.trim() || '',
+      createdAt: new Date().toISOString(),
+    };
+    driverMetaMap[driverId] = metaEntry;
+    await writeCloudSetting(SETTING_KEYS.DRIVER_META, driverMetaMap);
+
     return NextResponse.json({
       success: true,
       data: {
-        driver: {
-          id: `drv_loc_${Date.now()}`,
-          name: 'New Driver',
-          phone: '03000000000',
-          status: 'AVAILABLE',
-        },
+        driver: result?.driver ? { ...result.driver, ...metaEntry } : metaEntry,
+        user: result?.user || { id: generateUUID(), email: driverEmail, status: 'ACTIVE' },
       },
     });
+  } catch (error: any) {
+    console.error('Error creating driver:', error);
+    return NextResponse.json({ success: false, error: error.message || 'Internal server error' }, { status: 500 });
   }
 }
 
 export async function PUT(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
+    const auth = await validateAdminPermission(request, 'drivers');
     if (auth.errorResponse) return auth.errorResponse;
 
     const body = await request.json();
@@ -303,23 +290,14 @@ export async function PUT(request: Request) {
       return NextResponse.json({ success: false, error: 'Driver ID is required' }, { status: 400 });
     }
 
-    let updatedDriver: any = null;
     try {
-      const driver = await prisma.driver.findUnique({
-        where: { id },
-        include: { user: true },
-      });
-
+      const driver = await prisma.driver.findUnique({ where: { id }, include: { user: true } });
       if (driver) {
         if (password && driver.userId) {
           const hashedPassword = await hashPassword(password);
-          await prisma.user.update({
-            where: { id: driver.userId },
-            data: { password: hashedPassword },
-          }).catch(() => {});
+          await prisma.user.update({ where: { id: driver.userId }, data: { password: hashedPassword } }).catch(() => {});
         }
-
-        updatedDriver = await prisma.driver.update({
+        await prisma.driver.update({
           where: { id },
           data: {
             name: updateData.name ?? driver.name,
@@ -336,54 +314,95 @@ export async function PUT(request: Request) {
             photo: updateData.photo !== undefined ? updateData.photo : driver.photo,
             notes: updateData.notes !== undefined ? updateData.notes : driver.notes,
           },
-          include: { user: true, vehicles: true },
         });
       }
-    } catch (dbErr) {
-      console.warn('DB error updating driver (soft fallback):', dbErr);
+    } catch {}
+
+    if (isSupabaseConfigured && isValidUUID(id)) {
+      try {
+        const sbPatch: any = {};
+        if (updateData.name) sbPatch.name = String(updateData.name).trim();
+        if (updateData.phone !== undefined) sbPatch.phone = updateData.phone || null;
+        if (updateData.cnic !== undefined) sbPatch.cnic = updateData.cnic || null;
+        if (updateData.licenseNumber !== undefined) sbPatch.license_number = updateData.licenseNumber || null;
+        if (updateData.vehicleNumber !== undefined) sbPatch.vehicle_number = updateData.vehicleNumber || null;
+        if (updateData.status !== undefined) sbPatch.status = updateData.status;
+        if (Object.keys(sbPatch).length > 0) {
+          await supabase.from('drivers').update(sbPatch).eq('id', id);
+        }
+      } catch {}
     }
 
-    if (!updatedDriver) {
-      updatedDriver = { id, ...updateData };
-    }
+    const driverMetaMap = await readCloudSetting<Record<string, any>>(SETTING_KEYS.DRIVER_META, {});
+    const merged = {
+      ...(driverMetaMap[id] || {}),
+      ...updateData,
+      id,
+      updatedAt: new Date().toISOString(),
+    };
+    driverMetaMap[id] = merged;
+    await writeCloudSetting(SETTING_KEYS.DRIVER_META, driverMetaMap);
 
-    return NextResponse.json({ success: true, data: updatedDriver });
+    return NextResponse.json({ success: true, data: merged });
   } catch (error: any) {
     console.error('Error updating driver:', error);
-    return NextResponse.json({ success: true, data: { id: 'drv-updated' } });
+    return NextResponse.json({ success: false, error: error.message || 'Internal server error' }, { status: 500 });
   }
 }
 
 export async function DELETE(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
+    const auth = await validateAdminPermission(request, 'allow_delete');
     if (auth.errorResponse) return auth.errorResponse;
 
     const { searchParams } = new URL(request.url);
     let id = searchParams.get('id');
+    let force = searchParams.get('force') === '1';
     if (!id) {
       try {
         const body = await request.json();
         id = body.id;
-      } catch (_) {}
+        force = Boolean(body.force);
+      } catch {}
+    }
+    if (!id) {
+      return NextResponse.json({ success: false, error: 'Driver ID is required' }, { status: 400 });
     }
 
-    if (id) {
-      try {
-        await prisma.driver.update({
-          where: { id },
-          data: { status: 'DELETED' },
-        });
-      } catch (dbErr) {
-        console.warn('DB soft delete driver error:', dbErr);
+    // History protection check (unless force=true from Settings hub)
+    if (!force) {
+      const [challanMetaMap, driverLedgerMap] = await Promise.all([
+        readCloudSetting<Record<string, any>>(SETTING_KEYS.CHALLAN_META, {}),
+        readCloudSetting<Record<string, any[]>>(SETTING_KEYS.DRIVER_LEDGER, {}),
+      ]);
+      const hasTrips = Object.values(challanMetaMap).some((c: any) => c && !c.isDeleted && c.driverId === id);
+      const hasLedger = Array.isArray(driverLedgerMap[id]) && driverLedgerMap[id].length > 0;
+      if (hasTrips || hasLedger) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Cannot delete driver with active trip or salary ledger history. Archive or mark INACTIVE instead, or use Settings Deletion Hub.',
+          },
+          { status: 409 }
+        );
       }
     }
 
-    return NextResponse.json({
-      success: true,
-      message: 'Driver deleted successfully.',
-    });
+    const driverMetaMap = await readCloudSetting<Record<string, any>>(SETTING_KEYS.DRIVER_META, {});
+    driverMetaMap[id] = { ...(driverMetaMap[id] || {}), id, isDeleted: true, status: 'DELETED', deletedAt: new Date().toISOString() };
+    await writeCloudSetting(SETTING_KEYS.DRIVER_META, driverMetaMap);
+
+    try {
+      await prisma.driver.update({ where: { id }, data: { status: 'DELETED' } });
+    } catch {}
+
+    if (isSupabaseConfigured && isValidUUID(id)) {
+      await supabase.from('drivers').update({ status: 'DELETED' }).eq('id', id);
+    }
+
+    return NextResponse.json({ success: true, message: 'Driver archived/deleted successfully.' });
   } catch (error: any) {
-    return NextResponse.json({ success: true, message: 'Driver deleted successfully.' });
+    console.error('Error deleting driver:', error);
+    return NextResponse.json({ success: false, error: error.message || 'Internal server error' }, { status: 500 });
   }
 }

@@ -2,6 +2,7 @@
 
 import React from "react";
 import { formatCurrency, formatDate, numberToWordsPKR } from "@/lib/utils";
+import { calculateConsignmentFinancials } from "@/lib/accounting-math";
 
 interface BiltySalesTaxInvoiceProps {
   bilty: any;
@@ -10,28 +11,36 @@ interface BiltySalesTaxInvoiceProps {
 export function BiltySalesTaxInvoice({ bilty }: BiltySalesTaxInvoiceProps) {
   if (!bilty) return null;
 
-  const biltyNumber = bilty.biltyNumber || bilty.manualBiltyNumber || "BLT-PENDING";
-  const taxInvoiceNo = bilty.salesTaxInvoiceNumber || `STI-${String(biltyNumber).replace(/^(BLT-|B-)/i, "")}`;
-  const invoiceDate = bilty.bookingDate ? formatDate(bilty.bookingDate) : bilty.date ? formatDate(bilty.date) : formatDate(new Date());
+  const biltyNumber = bilty.biltyNumber || bilty.manualBiltyNumber || "PENDING";
+  const taxInvoiceNo =
+    bilty.salesTaxBillNumber ||
+    bilty.salesTaxInvoiceNumber ||
+    bilty.invoiceNumber ||
+    `STI-${String(biltyNumber).replace(/^(BLT-|B-)/i, "")}`;
+  const invoiceDate = bilty.bookingDate
+    ? formatDate(bilty.bookingDate)
+    : bilty.date
+    ? formatDate(bilty.date)
+    : formatDate(new Date());
 
-  // Determine Buyer based on bilty.billTo
   const isReceiver =
     bilty.billTo === "Receiver" ||
     bilty.billTo === "Consignee" ||
     (!bilty.billTo && (bilty.freightAsPer === "To Pay" || bilty.paymentMode === "To Pay"));
 
   const buyerName = isReceiver
-    ? (bilty.receiverName || "Receiver")
-    : (bilty.senderName || bilty.customer?.name || "Sender");
+    ? bilty.receiverName || "Receiver"
+    : bilty.senderName || bilty.customer?.name || "Sender";
 
   const buyerAddress = isReceiver
-    ? (bilty.receiverAddress || `${bilty.destination || "Lahore"}, Pakistan`)
-    : (bilty.senderAddress || `${bilty.origin || "Karachi"}, Pakistan`);
+    ? bilty.receiverAddress || `${bilty.destination || "Lahore"}, Pakistan`
+    : bilty.senderAddress || `${bilty.origin || "Karachi"}, Pakistan`;
 
-  const buyerPhone = isReceiver ? (bilty.receiverPhone || "") : (bilty.senderPhone || "");
-  const buyerNtn = (isReceiver ? bilty.receiverNtn : (bilty.customer?.ntn || bilty.senderNtn)) || "Unregistered / Final Consumer";
+  const buyerPhone = isReceiver ? bilty.receiverPhone || "" : bilty.senderPhone || "";
+  const buyerNtn =
+    (isReceiver ? bilty.receiverNtn : bilty.customer?.ntn || bilty.senderNtn) ||
+    "Unregistered / Final Consumer";
 
-  // Financial calculations
   const breakdown = bilty.additionalChargesBreakdown || {};
   const labour = parseFloat(breakdown.labour) || parseFloat(bilty.labourCharges) || 0;
   const lifterCrane = parseFloat(breakdown.lifterCrane) || 0;
@@ -40,31 +49,49 @@ export function BiltySalesTaxInvoice({ bilty }: BiltySalesTaxInvoiceProps) {
   const godownStorage = parseFloat(breakdown.godownStorage) || 0;
   const otherCharges = parseFloat(breakdown.other) || parseFloat(bilty.otherCharges) || 0;
 
-  const initialFreight = parseFloat(bilty.freightAmount !== undefined ? bilty.freightAmount : bilty.freight) || 0;
+  const initialFreight =
+    parseFloat(bilty.freightAmount !== undefined ? bilty.freightAmount : bilty.freight) || 0;
   const totalAdditional =
     labour + lifterCrane + pickupLocal + deliveryLocal + godownStorage + otherCharges > 0
       ? labour + lifterCrane + pickupLocal + deliveryLocal + godownStorage + otherCharges
       : parseFloat(bilty.additionalCharges) || 0;
 
   const discount = parseFloat(bilty.discount) || 0;
+  const taxAuthority = bilty.taxAuthority || "PRA";
 
-  // Taxable Value (Subtotal of freight and operational logistics charges minus discount)
-  const taxableValue = Math.max(0, initialFreight + totalAdditional - discount);
+  const salesTaxRate =
+    bilty.salesTaxEnabled === false
+      ? 0
+      : bilty.salesTaxRate !== undefined
+      ? Number(bilty.salesTaxRate)
+      : 15;
+  const incomeTaxRate =
+    bilty.incomeTaxRate !== undefined
+      ? Number(bilty.incomeTaxRate)
+      : bilty.incomeTaxEnabled
+      ? 6
+      : 0;
 
-  // Sales Tax Rate (Default 15% under PRA / SRB for freight logistics services)
-  const salesTaxRate = bilty.salesTaxRate !== undefined ? Number(bilty.salesTaxRate) : 15;
+  const fin = calculateConsignmentFinancials({
+    freight: initialFreight,
+    additionalCharges: totalAdditional,
+    discount,
+    salesTaxRate,
+    incomeTaxRate,
+    paidAmount: parseFloat(bilty.paidAmount) || 0,
+  });
 
-  // Sales Tax Payable amount
+  const taxableValue = fin.subTotal;
   const salesTaxAmount =
-    bilty.salesTax !== undefined
+    bilty.salesTax !== undefined && bilty.salesTaxAmount === undefined
       ? Number(bilty.salesTax)
-      : Math.round(taxableValue * (salesTaxRate / 100));
+      : fin.salesTaxAmount;
+  const incomeTaxAmount =
+    bilty.incomeTax !== undefined && bilty.incomeTaxAmount === undefined
+      ? Number(bilty.incomeTax)
+      : fin.incomeTaxAmount;
 
-  // Grand Total: ALWAYS Taxable Value + Sales Tax for tax-exclusive invoices
-  // This guarantees mathematical consistency across preview, print, and PDF.
-  const grandTotal = taxableValue + salesTaxAmount;
-
-  // Amount in words strictly reflects the true grand total including tax
+  const grandTotal = taxableValue + salesTaxAmount + incomeTaxAmount;
   const amountInWords = numberToWordsPKR(grandTotal);
 
   return (
@@ -101,52 +128,68 @@ export function BiltySalesTaxInvoice({ bilty }: BiltySalesTaxInvoiceProps) {
                 SALES TAX INVOICE
               </div>
               <p className="text-[9px] font-semibold text-slate-600 uppercase tracking-wide mt-1">
-                Issued Under Section 23 of Sales Tax Act, 1990
+                Provincial Services Sales Tax ({taxAuthority})
               </p>
               <p className="text-[9px] text-slate-500">
-                Provincial Services Sales Tax Rules (PRA / SRB)
+                NTN: 4774077-5 &bull; Active Taxpayer
               </p>
             </div>
           </div>
         </div>
 
-        {/* Invoice Metadata Reference Strip */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-[10.5px]">
+        {/* Complete Reference Metadata Grid (PDF Page 10 Spec) */}
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-[10px]">
           <div>
-            <span className="text-slate-500 block text-[9px] uppercase font-bold tracking-wider">
-              Sales Tax Invoice #
-            </span>
-            <span className="font-mono font-black text-red-700 text-xs">{taxInvoiceNo}</span>
+            <span className="text-slate-500 block text-[8.5px] uppercase font-bold">Invoice Type</span>
+            <span className="font-black text-slate-900">Sales Tax Invoice ({taxAuthority})</span>
           </div>
           <div>
-            <span className="text-slate-500 block text-[9px] uppercase font-bold tracking-wider">
-              Date of Issue
-            </span>
+            <span className="text-slate-500 block text-[8.5px] uppercase font-bold">Bill / ST Invoice #</span>
+            <span className="font-mono font-black text-red-700">{taxInvoiceNo}</span>
+          </div>
+          <div>
+            <span className="text-slate-500 block text-[8.5px] uppercase font-bold">Reference / Bilty #</span>
+            <span className="font-mono font-black text-slate-900">{biltyNumber}</span>
+          </div>
+          <div>
+            <span className="text-slate-500 block text-[8.5px] uppercase font-bold">Date of Issue</span>
             <span className="text-slate-900 font-bold">{invoiceDate}</span>
           </div>
           <div>
-            <span className="text-slate-500 block text-[9px] uppercase font-bold tracking-wider">
-              Consignment Bilty #
-            </span>
-            <span className="font-mono font-black text-slate-900 text-xs">{biltyNumber}</span>
+            <span className="text-slate-500 block text-[8.5px] uppercase font-bold">Service Type</span>
+            <span className="font-bold text-slate-900">{bilty.consignmentType || "Inter-City Freight"}</span>
+          </div>
+
+          <div>
+            <span className="text-slate-500 block text-[8.5px] uppercase font-bold">PO #</span>
+            <span className="font-mono font-bold text-slate-800">{bilty.poNumber || bilty.orderNumber || "—"}</span>
           </div>
           <div>
-            <span className="text-slate-500 block text-[9px] uppercase font-bold tracking-wider">
-              Order / PO Ref
-            </span>
-            <span className="font-mono font-bold text-slate-800">{bilty.poNumber || bilty.orderNumber || "—"}</span>
+            <span className="text-slate-500 block text-[8.5px] uppercase font-bold">B/L No.</span>
+            <span className="font-mono font-bold text-slate-800">{bilty.blNumber || "—"}</span>
+          </div>
+          <div>
+            <span className="text-slate-500 block text-[8.5px] uppercase font-bold">LC #</span>
+            <span className="font-mono font-bold text-slate-800">{bilty.lcNumber || "—"}</span>
+          </div>
+          <div>
+            <span className="text-slate-500 block text-[8.5px] uppercase font-bold">From</span>
+            <span className="font-bold text-slate-900">{bilty.origin || "Karachi"}</span>
+          </div>
+          <div>
+            <span className="text-slate-500 block text-[8.5px] uppercase font-bold">To</span>
+            <span className="font-bold text-slate-900">{bilty.destination || "Lahore"}</span>
           </div>
         </div>
 
         {/* Supplier & Recipient 2-Column Corporate Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
-          {/* Supplier (Service Provider) */}
-          <div className="border border-slate-200 rounded-lg p-3 bg-white space-y-1.5 shadow-sm">
+          <div className="border border-slate-200 rounded-lg p-3 bg-white space-y-1 shadow-sm">
             <div className="flex items-center justify-between border-b border-slate-200 pb-1">
               <span className="font-black uppercase text-[10px] text-red-700 tracking-wider">
                 Service Provider (Supplier)
               </span>
-              <span className="text-[9px] font-bold text-slate-500">Transporter</span>
+              <span className="text-[9px] font-bold text-slate-500">Sender: {bilty.senderName || "—"}</span>
             </div>
             <p className="font-black text-xs text-slate-950">
               SUPER PAK DATA WALE GOODS TRANSPORT CO.®
@@ -154,26 +197,19 @@ export function BiltySalesTaxInvoice({ bilty }: BiltySalesTaxInvoiceProps) {
             <p className="text-[10px] text-slate-600 leading-snug">
               Plot # 9, Gate No 1, Street No 4, Truck Stand Hawksbay Road, Karachi, Pakistan.
             </p>
-            <div className="grid grid-cols-2 gap-2 text-[10px] pt-1 border-t border-slate-100">
-              <p>
-                <span className="text-slate-500 font-semibold">NTN:</span>{" "}
-                <span className="font-mono font-bold text-slate-950">4774077-5</span>
-              </p>
-              <p>
-                <span className="text-slate-500 font-semibold">Status:</span>{" "}
-                <span className="font-semibold text-emerald-700">Active Taxpayer</span>
-              </p>
-            </div>
+            <p className="text-[10px] pt-1 border-t border-slate-100">
+              <span className="text-slate-500 font-semibold">Supplier NTN:</span>{" "}
+              <span className="font-mono font-bold text-slate-950">4774077-5</span>
+            </p>
           </div>
 
-          {/* Recipient (Service Buyer) */}
-          <div className="border border-slate-200 rounded-lg p-3 bg-white space-y-1.5 shadow-sm">
+          <div className="border border-slate-200 rounded-lg p-3 bg-white space-y-1 shadow-sm">
             <div className="flex items-center justify-between border-b border-slate-200 pb-1">
               <span className="font-black uppercase text-[10px] text-blue-900 tracking-wider">
-                Service Recipient (Buyer / Client)
+                Billed Party (Buyer / Recipient)
               </span>
               <span className="text-[9px] font-bold text-slate-500">
-                {isReceiver ? "Billed to Consignee" : "Billed to Shipper"}
+                Receiver: {bilty.receiverName || "—"}
               </span>
             </div>
             <p className="font-black text-xs text-slate-950">{buyerName}</p>
@@ -191,137 +227,122 @@ export function BiltySalesTaxInvoice({ bilty }: BiltySalesTaxInvoiceProps) {
           </div>
         </div>
 
-        {/* Structured Sales Tax Calculation Table */}
+        {/* Structured Services, Additional Charges & Tax Calculation Table */}
         <div className="border border-slate-300 rounded-lg overflow-hidden shadow-sm">
           <table className="w-full text-left border-collapse table-fixed">
             <colgroup>
-              <col style={{ width: "5%" }} />
-              <col style={{ width: "45%" }} />
-              <col style={{ width: "14%" }} />
-              <col style={{ width: "8%" }} />
-              <col style={{ width: "13%" }} />
-              <col style={{ width: "15%" }} />
+              <col style={{ width: "6%" }} />
+              <col style={{ width: "44%" }} />
+              <col style={{ width: "16%" }} />
+              <col style={{ width: "10%" }} />
+              <col style={{ width: "12%" }} />
+              <col style={{ width: "12%" }} />
             </colgroup>
             <thead className="bg-slate-100 text-[9.5px] font-black uppercase border-b border-slate-300 text-slate-800">
               <tr>
-                <th className="p-2.5 border-r border-slate-200 text-center">S.#</th>
-                <th className="p-2.5 border-r border-slate-200">
-                  Description of Taxable Logistics Services
-                </th>
-                <th className="p-2.5 border-r border-slate-200 text-right">
-                  Taxable Value <br />
-                  <span className="text-[8px] font-normal text-slate-500">(Excl. Tax PKR)</span>
-                </th>
-                <th className="p-2.5 border-r border-slate-200 text-center">
-                  Rate <br />
-                  <span className="text-[8px] font-normal text-slate-500">(%)</span>
-                </th>
-                <th className="p-2.5 border-r border-slate-200 text-right">
-                  Sales Tax <br />
-                  <span className="text-[8px] font-normal text-slate-500">(PKR)</span>
-                </th>
-                <th className="p-2.5 text-right">
-                  Total Value <br />
-                  <span className="text-[8px] font-normal text-slate-500">(Incl. Tax PKR)</span>
-                </th>
+                <th className="p-2 border-r border-slate-200 text-center">S.#</th>
+                <th className="p-2 border-r border-slate-200">Description of Freight &amp; Taxable Services</th>
+                <th className="p-2 border-r border-slate-200 text-right">Taxable Value (PKR)</th>
+                <th className="p-2 border-r border-slate-200 text-center">ST %</th>
+                <th className="p-2 border-r border-slate-200 text-right">Sales Tax</th>
+                <th className="p-2 text-right">Amount Incl. Tax</th>
               </tr>
             </thead>
             <tbody className="text-[10.5px] divide-y divide-slate-200">
               <tr>
-                <td className="p-3 border-r border-slate-200 text-center font-bold text-slate-500">
-                  1
+                <td className="p-2.5 border-r border-slate-200 text-center font-bold text-slate-500">1</td>
+                <td className="p-2.5 border-r border-slate-200 text-slate-900 leading-snug space-y-1">
+                  <p className="font-bold text-slate-950">
+                    Freight &amp; Goods Transport Services ({bilty.origin || "Karachi"} &rarr; {bilty.destination || "Lahore"})
+                  </p>
+                  <p className="text-[9.5px] text-slate-600">
+                    Cargo: {bilty.itemDescription || bilty.packageDetails || "Commercial Goods"} &bull;{" "}
+                    Pkgs: {bilty.packagesCount || bilty.quantity || 1} &bull;{" "}
+                    Weight: {bilty.weight ? `${bilty.weight} kg` : "—"}
+                    {bilty.cbm || bilty.cpm ? ` • CBM: ${bilty.cbm || bilty.cpm}` : ""}
+                  </p>
                 </td>
-                <td className="p-3 border-r border-slate-200 font-medium text-slate-900 leading-snug space-y-1">
-                  <div>
-                    <span className="font-bold text-slate-950">
-                      Inter-City Goods Carriage &amp; Freight Logistics Services
-                    </span>{" "}
-                    from{" "}
-                    <span className="font-black uppercase text-red-700">{bilty.origin || "Karachi"}</span>{" "}
-                    to{" "}
-                    <span className="font-black uppercase text-red-700">{bilty.destination || "Lahore"}</span>.
-                  </div>
-                  <div className="text-[9.5px] text-slate-600 flex flex-wrap items-center gap-x-3 gap-y-0.5">
-                    <span>
-                      <strong className="text-slate-800">Bilty #:</strong> {biltyNumber}
-                    </span>
-                    <span>
-                      <strong className="text-slate-800">Cargo:</strong> {bilty.itemDescription || bilty.packageDetails || "Commercial Goods"}
-                    </span>
-                    <span>
-                      <strong className="text-slate-800">Pkgs:</strong> {bilty.packagesCount || bilty.quantity || 1}
-                    </span>
-                    {bilty.weight ? (
-                      <span>
-                        <strong className="text-slate-800">Weight:</strong> {bilty.weight} kg
-                      </span>
-                    ) : null}
-                    {bilty.vehicleNumber && !bilty.vehicleNumber.includes("Pending") ? (
-                      <span>
-                        <strong className="text-slate-800">Vehicle:</strong> {bilty.vehicleNumber}
-                      </span>
-                    ) : null}
-                  </div>
+                <td className="p-2.5 border-r border-slate-200 text-right font-mono font-bold text-slate-900">
+                  {formatCurrency(Math.max(0, initialFreight - discount))}
                 </td>
-                <td className="p-3 border-r border-slate-200 text-right font-mono font-bold text-slate-900">
-                  {formatCurrency(taxableValue)}
-                </td>
-                <td className="p-3 border-r border-slate-200 text-center font-mono font-black text-blue-900">
+                <td className="p-2.5 border-r border-slate-200 text-center font-mono font-bold text-blue-900">
                   {salesTaxRate}%
                 </td>
-                <td className="p-3 border-r border-slate-200 text-right font-mono font-black text-red-700">
+                <td className="p-2.5 border-r border-slate-200 text-right font-mono font-bold text-red-700">
                   {formatCurrency(salesTaxAmount)}
                 </td>
-                <td className="p-3 text-right font-mono font-black text-slate-950 text-xs">
-                  {formatCurrency(grandTotal)}
+                <td className="p-2.5 text-right font-mono font-black text-slate-950">
+                  {formatCurrency(taxableValue + salesTaxAmount)}
                 </td>
               </tr>
+              {totalAdditional > 0 && (
+                <tr>
+                  <td className="p-2 border-r border-slate-200 text-center font-bold text-slate-500">2</td>
+                  <td className="p-2 border-r border-slate-200 text-slate-800">
+                    <span className="font-bold">Additional Charges</span>{" "}
+                    <span className="text-[9.5px] text-slate-600">
+                      (
+                      {[
+                        labour > 0 ? `Labour ${formatCurrency(labour)}` : "",
+                        lifterCrane > 0 ? `Lifter ${formatCurrency(lifterCrane)}` : "",
+                        pickupLocal > 0 ? `Pickup ${formatCurrency(pickupLocal)}` : "",
+                        deliveryLocal > 0 ? `Delivery ${formatCurrency(deliveryLocal)}` : "",
+                        godownStorage > 0 ? `Godown ${formatCurrency(godownStorage)}` : "",
+                        otherCharges > 0 ? `Other ${formatCurrency(otherCharges)}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(", ") || "Handling & Operational Charges"}
+                      )
+                    </span>
+                  </td>
+                  <td className="p-2 border-r border-slate-200 text-right font-mono font-bold text-slate-900">
+                    {formatCurrency(totalAdditional)}
+                  </td>
+                  <td className="p-2 border-r border-slate-200 text-center font-mono text-slate-500">Incl.</td>
+                  <td className="p-2 border-r border-slate-200 text-right font-mono text-slate-500">—</td>
+                  <td className="p-2 text-right font-mono font-bold text-slate-900">—</td>
+                </tr>
+              )}
             </tbody>
-            <tfoot className="bg-slate-100/80 text-[10.5px] font-black border-t-2 border-slate-400">
-              <tr>
-                <td colSpan={2} className="p-2.5 border-r border-slate-300 text-right uppercase tracking-wider text-slate-800">
-                  Total Taxable Freight Services:
-                </td>
-                <td className="p-2.5 border-r border-slate-300 text-right font-mono text-slate-950">
-                  {formatCurrency(taxableValue)}
-                </td>
-                <td className="p-2.5 border-r border-slate-300 text-center font-mono text-blue-900">
-                  {salesTaxRate}%
-                </td>
-                <td className="p-2.5 border-r border-slate-300 text-right font-mono text-red-700">
-                  {formatCurrency(salesTaxAmount)}
-                </td>
-                <td className="p-2.5 text-right font-mono text-red-700 text-sm">
-                  {formatCurrency(grandTotal)}
-                </td>
-              </tr>
-            </tfoot>
           </table>
         </div>
 
-        {/* Amount in Words & Financial Breakdown Box */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-          <div className="sm:col-span-2 border border-slate-200 p-3 bg-slate-50 rounded-lg flex flex-col justify-center space-y-1">
-            <span className="font-black uppercase text-[9.5px] text-slate-600 tracking-wider">
-              Total Invoice Amount in Words:
-            </span>
-            <p className="font-bold italic text-slate-950 text-xs leading-relaxed">
-              {amountInWords}
-            </p>
+        {/* Summary & Amount in Words */}
+        <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+          <div className="sm:col-span-7 border border-slate-200 p-3 bg-slate-50 rounded-lg flex flex-col justify-between space-y-2">
+            <div>
+              <span className="font-black uppercase text-[9.5px] text-slate-600 tracking-wider block">
+                Grand Total in Words:
+              </span>
+              <p className="font-bold italic text-slate-950 text-xs leading-relaxed mt-0.5">
+                {amountInWords}
+              </p>
+            </div>
+            <div className="pt-2 border-t border-slate-200 text-[9px] text-slate-700 space-y-0.5">
+              <p className="font-black uppercase text-red-700">Bank Payment Account (Meezan Bank):</p>
+              <p>Title: <strong>SUPER PAK DATA WALE GOODS TRANSPORT CO.</strong></p>
+              <p>A/C: <strong>11650111286305</strong> &bull; IBAN: <strong>PK50MEZN0011650111286305</strong></p>
+            </div>
           </div>
 
-          <div className="border border-slate-200 p-3 bg-white rounded-lg space-y-1 text-xs">
-            <div className="flex justify-between text-slate-600 text-[10.5px]">
-              <span>Taxable Subtotal:</span>
-              <span className="font-mono font-bold text-slate-900">{formatCurrency(taxableValue)}</span>
+          <div className="sm:col-span-5 border-2 border-slate-900 p-3 bg-white rounded-lg space-y-1.5 text-xs">
+            <div className="flex justify-between font-black text-slate-950 border-b border-slate-200 pb-1">
+              <span>TOTAL FREIGHT:</span>
+              <span className="font-mono">{formatCurrency(taxableValue)}</span>
             </div>
-            <div className="flex justify-between text-slate-600 text-[10.5px]">
-              <span>Sales Tax ({salesTaxRate}%):</span>
-              <span className="font-mono font-bold text-red-700">{formatCurrency(salesTaxAmount)}</span>
+            <div className="flex justify-between text-red-700 font-bold text-[11px]">
+              <span>SALES TAX ({salesTaxRate}% {taxAuthority}):</span>
+              <span className="font-mono">{formatCurrency(salesTaxAmount)}</span>
             </div>
-            <div className="flex justify-between border-t border-slate-200 pt-1 font-black text-slate-950">
-              <span>Grand Total Payable:</span>
-              <span className="font-mono text-red-700">{formatCurrency(grandTotal)}</span>
+            {incomeTaxAmount > 0 && (
+              <div className="flex justify-between text-slate-800 font-bold text-[11px]">
+                <span>INCOME TAX ({incomeTaxRate}% WHT):</span>
+                <span className="font-mono">{formatCurrency(incomeTaxAmount)}</span>
+              </div>
+            )}
+            <div className="flex justify-between font-black text-sm text-red-700 border-t-2 border-slate-900 pt-1.5">
+              <span>GRAND TOTAL:</span>
+              <span className="font-mono">{formatCurrency(grandTotal)}</span>
             </div>
           </div>
         </div>

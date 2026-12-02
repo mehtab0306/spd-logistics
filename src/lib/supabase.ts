@@ -479,6 +479,9 @@ export interface ChallanPayload {
   created_at?: string | null;
   origin?: string | null;
   destination?: string | null;
+  origin_hub?: string | null;
+  destination_hub?: string | null;
+  total_bilties?: number | null;
   total_truck_hire?: number | null;
   advance_paid?: number | null;
   balance_payable?: number | null;
@@ -502,6 +505,13 @@ export async function safeUpsertChallan(
   if (payload.status?.trim()) corePayload.status = payload.status.trim();
   if (payload.dispatch_date?.trim()) corePayload.dispatch_date = payload.dispatch_date.trim();
   if (payload.created_at?.trim()) corePayload.created_at = payload.created_at.trim();
+  const originHub = payload.origin_hub?.trim() || payload.origin?.trim();
+  const destHub = payload.destination_hub?.trim() || payload.destination?.trim();
+  if (originHub) corePayload.origin_hub = originHub;
+  if (destHub) corePayload.destination_hub = destHub;
+  if (typeof payload.total_bilties === 'number' && Number.isFinite(payload.total_bilties)) {
+    corePayload.total_bilties = payload.total_bilties;
+  }
 
   // Attempt 1: Upsert with valid UUID if provided
   if (validId) {

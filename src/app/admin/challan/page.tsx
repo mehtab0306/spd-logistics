@@ -43,10 +43,12 @@ import {
   mergeLocalWithApi,
   setCookieCache,
 } from "@/lib/local-persistence";
+import { supabase, isSupabaseConfigured } from "@/lib/supabase";
 import { PAKISTAN_CITIES } from "@/lib/constants";
 import { exportToExcel } from "@/lib/export-excel";
 import { HybridCombobox } from "@/components/ui/hybrid-combobox";
-import { supabase, isSupabaseConfigured, safeUpsertChallan, generateUUID } from "@/lib/supabase";
+import { compressImageFile, formatActualCargoItems } from "@/lib/accounting-math";
+import { generateUUID } from "@/lib/supabase";
 
 export default function ChallanPage() {
   const router = useRouter();
@@ -78,6 +80,7 @@ export default function ChallanPage() {
     warehouse: "KARACHI",
     origin: "Karachi",
     destination: "Lahore",
+    bookingStops: [] as string[],
     deliveryStops: [] as string[],
     priority: "NORMAL" as "NORMAL" | "URGENT",
     expectedArrivalDate: "",
@@ -87,6 +90,7 @@ export default function ChallanPage() {
     brokerId: "",
     brokerName: "",
     brokerPhone: "",
+    truckOwnerPhone: "",
     brokerFreight: "",
     brokerAdvance: "",
 
@@ -317,13 +321,17 @@ export default function ChallanPage() {
       setDrivers(dedupedDrivers);
       setBrokers(mergeLocalWithApi(getStoredBrokers(), apiBrokers, []));
 
-      // Auto-suggest sequential Challan number
-      const year = new Date().getFullYear();
-      const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-      setChallanData((prev) => ({
-        ...prev,
-        challanNumber: `CHL-${year}-${randomSuffix}`,
-      }));
+      // Auto-suggest sequential Challan number from cloud counter
+      try {
+        const seqRes = await fetch("/api/admin/challan?nextNumber=1");
+        const seqJson = await seqRes.json().catch(() => null);
+        if (seqRes.ok && seqJson?.nextNumber) {
+          setChallanData((prev) => ({
+            ...prev,
+            challanNumber: prev.challanNumber || String(seqJson.nextNumber),
+          }));
+        }
+      } catch {}
     } catch (err) {
       console.error("Error loading challan setup data:", err);
       const localUnassigned = getStoredBilties().filter((b: any) => {
@@ -514,8 +522,7 @@ export default function ChallanPage() {
       const uniqueId = generateUUID();
       const timestamp = new Date().toISOString();
       const year = new Date().getFullYear();
-      const finalChallanNo =
-        challanData.challanNumber.trim() || `CHL-${year}-${Math.floor(1000 + Math.random() * 9000)}`;
+      const finalChallanNo = challanData.challanNumber.trim();
 
       const updatedConsignments = selectedBiltiesList.map((b) => {
         const fullQty = Number(b.quantity) || 1;
@@ -564,7 +571,7 @@ export default function ChallanPage() {
         }
       });
 
-      const newChallanRecord = {
+      const newChallanRecord: any = {
         id: uniqueId,
         challanNumber: finalChallanNo,
         date: challanData.date ? new Date(challanData.date).toISOString() : timestamp,
@@ -572,7 +579,8 @@ export default function ChallanPage() {
         warehouse: challanData.warehouse || "KARACHI",
         origin: challanData.origin || "Karachi",
         destination: challanData.destination || "Lahore",
-        deliveryStops: challanData.deliveryStops,
+        bookingStops: challanData.bookingStops.filter(Boolean),
+        deliveryStops: challanData.deliveryStops.filter(Boolean),
         priority: challanData.priority,
         expectedArrivalDate: challanData.expectedArrivalDate || null,
         expectedArrivalTime: challanData.expectedArrivalTime || null,
@@ -580,6 +588,7 @@ export default function ChallanPage() {
         brokerId: isBroker ? challanData.brokerId || null : null,
         brokerName: isBroker ? challanData.brokerName || null : null,
         brokerPhone: isBroker ? challanData.brokerPhone || null : null,
+        truckOwnerPhone: isBroker ? challanData.truckOwnerPhone || null : null,
         brokerFreight: isBroker ? truckFreightCost : 0,
         brokerAdvance: isBroker ? driverAdvancePaid : 0,
         brokerBalance: isBroker ? driverBalanceDue : 0,
@@ -600,99 +609,48 @@ export default function ChallanPage() {
         notes: challanData.notes.trim() || null,
         loadingPhotos: challanData.loadingPhotos,
         consignments: updatedConsignments,
-        isLocal: true,
+        isLocal: false,
         createdAt: timestamp,
       };
 
-      // 1. Direct Supabase write (fast path)
-      let savedSuccessfully = false;
-      let lastErrorMessage = "";
-
-      if (isSupabaseConfigured) {
-        try {
-          const { success: sbOk, data: sbData, error: sbErr } = await safeUpsertChallan({
-            id: uniqueId,
-            challan_number: finalChallanNo,
-            vehicle_number: newChallanRecord.truckNumber || null,
-            driver_name: newChallanRecord.driverName || null,
-            driver_phone: newChallanRecord.driverPhone || null,
-            status: "In Transit",
-            dispatch_date: newChallanRecord.date,
-            created_at: timestamp,
-          });
-
-          if (sbOk && !sbErr) {
-            savedSuccessfully = true;
-            if (sbData?.id) {
-              newChallanRecord.id = sbData.id;
-            }
-
-            // Update linked bilties status in Supabase
-            if (selectedBiltyIds.length > 0) {
-              await supabase
-                .from("bilties")
-                .update({ status: "In Transit", challan_id: finalChallanNo })
-                .in("id", selectedBiltyIds);
-
-              await supabase
-                .from("bilties")
-                .update({ status: "In Transit", challan_id: finalChallanNo })
-                .in("bilty_number", selectedBiltyIds);
-            }
-          } else {
-            console.warn("Direct Supabase write notice, initiating server fallback:", sbErr);
-          }
-        } catch (sbEx: any) {
-          console.warn("Direct Supabase exception, initiating server fallback:", sbEx);
-        }
-      }
-
-      // 2. Resilient Server API Fallback (runs if direct Supabase failed, timed out, or unconfigured)
-      if (!savedSuccessfully) {
-        try {
-          const apiRes = await fetch("/api/admin/challan", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              id: uniqueId,
-              ...challanData,
-              challanNumber: finalChallanNo,
-              truckFreight: truckFreightCost,
-              advancePaidToDriver: driverAdvancePaid,
-              brokerFreight: isBroker ? truckFreightCost : 0,
-              brokerAdvance: isBroker ? driverAdvancePaid : 0,
-              selectedBiltyIds,
-              deliveryStops: challanData.deliveryStops,
-              priority: challanData.priority,
-              expectedArrivalDate: challanData.expectedArrivalDate,
-              expectedArrivalTime: challanData.expectedArrivalTime,
-              driverCnic: challanData.driverCnic,
-              driverSecondaryPhone: challanData.driverSecondaryPhone,
-              activeDriverPhone: challanData.activeDriverPhone,
-              loadingPhotos: challanData.loadingPhotos,
-              loadedQuantities: challanData.partialLoading,
-            }),
-          });
-          const apiJson = await apiRes.json().catch(() => null);
-          if (apiRes.ok && apiJson?.success) {
-            savedSuccessfully = true;
-            if (apiJson.data?.id || apiJson.challan?.id) {
-              newChallanRecord.id = apiJson.data?.id || apiJson.challan?.id;
-            }
-          } else {
-            lastErrorMessage = apiJson?.error || "Server could not persist challan.";
-          }
-        } catch (apiErr: any) {
-          lastErrorMessage = apiErr?.message || "Server network error";
-        }
-      }
-
-      if (!savedSuccessfully) {
+      // Single authoritative Server API dispatch with idempotency key (prevents double-saving)
+      const apiRes = await fetch("/api/admin/challan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: uniqueId,
+          idempotencyKey: `challan-dispatch-${uniqueId}`,
+          ...challanData,
+          challanNumber: finalChallanNo || undefined,
+          truckFreight: truckFreightCost,
+          advancePaidToDriver: driverAdvancePaid,
+          brokerFreight: isBroker ? truckFreightCost : 0,
+          brokerAdvance: isBroker ? driverAdvancePaid : 0,
+          brokerBalance: isBroker ? driverBalanceDue : 0,
+          selectedBiltyIds,
+          consignmentIds: selectedBiltyIds,
+          bookingStops: challanData.bookingStops.filter(Boolean),
+          deliveryStops: challanData.deliveryStops.filter(Boolean),
+          priority: challanData.priority,
+          expectedArrivalDate: challanData.expectedArrivalDate,
+          expectedArrivalTime: challanData.expectedArrivalTime,
+          driverCnic: challanData.driverCnic,
+          driverSecondaryPhone: challanData.driverSecondaryPhone,
+          activeDriverPhone: challanData.activeDriverPhone,
+          loadingPhotos: challanData.loadingPhotos,
+          loadedQuantities: challanData.partialLoading,
+        }),
+      });
+      const apiJson = await apiRes.json().catch(() => null);
+      if (!apiRes.ok || !apiJson?.success) {
         throw new Error(
-          lastErrorMessage ||
-          "Database Save Failed: Could not persist Challan. Please check connection."
+          apiJson?.error || "Database Save Failed: Could not persist Challan. Please check connection."
         );
       }
+      const persistedChallan = apiJson.data || apiJson.challan || newChallanRecord;
+      if (persistedChallan?.id) newChallanRecord.id = persistedChallan.id;
+      if (persistedChallan?.challanNumber) newChallanRecord.challanNumber = persistedChallan.challanNumber;
+      const resolvedChallanNo = newChallanRecord.challanNumber;
 
       // Synchronize locally only after affirmative database write
       const allSavedChallans = saveStoredChallan(newChallanRecord);
@@ -711,7 +669,7 @@ export default function ChallanPage() {
       });
       setSelectedBiltyIds([]);
 
-      setSuccessMsg(`Record created successfully! Challan ${finalChallanNo} generated and dispatched.`);
+      setSuccessMsg(`Record created successfully! Challan ${resolvedChallanNo} generated and dispatched.`);
       setPrintedChallan(newChallanRecord);
     } catch (err: any) {
       console.error("[ChallanPage] Error:", err);
@@ -888,11 +846,11 @@ export default function ChallanPage() {
             </div>
 
             {/* Bilties Selection Table */}
-            <div className="overflow-x-auto max-h-[580px] overflow-y-auto">
-              <table className="w-full text-left text-xs border-collapse">
+            <div className="max-h-[580px] overflow-y-auto">
+              <table className="w-full table-auto text-left text-xs border-collapse">
                 <thead className="bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 uppercase text-[10px] font-bold sticky top-0 z-10 shadow-xs">
                   <tr>
-                    <th className="p-3 w-10 text-center">
+                    <th className="p-2.5 w-8 text-center">
                       <input
                         type="checkbox"
                         checked={
@@ -903,14 +861,14 @@ export default function ChallanPage() {
                         className="rounded accent-spd-red w-4 h-4 cursor-pointer"
                       />
                     </th>
-                    <th className="p-3">Bilty # & Age</th>
-                    <th className="p-3">Route</th>
-                    <th className="p-3">Goods / Items</th>
-                    <th className="p-3">Shipper / Receiver (Bill To)</th>
-                    <th className="p-3 text-center">Priority</th>
-                    <th className="p-3 text-right">Weight & CBM</th>
-                    <th className="p-3 text-right">Freight</th>
-                    <th className="p-3 text-center">Status</th>
+                    <th className="p-2.5">Bilty # &amp; Age</th>
+                    <th className="p-2.5">Route</th>
+                    <th className="p-2.5">Goods / Items</th>
+                    <th className="p-2.5">Shipper / Receiver (Bill To)</th>
+                    <th className="p-2.5 text-center">Priority</th>
+                    <th className="p-2.5 text-right">Weight &amp; CBM</th>
+                    <th className="p-2.5 text-right">Freight</th>
+                    <th className="p-2.5 text-center">Status</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -933,6 +891,7 @@ export default function ChallanPage() {
                       const isSenderBilled = (b.billTo || b.billedParty || "").toLowerCase().includes("sender") ||
                         (b.paymentMode === "PAID" && !(b.billTo || b.billedParty || "").toLowerCase().includes("receiver"));
                       const loadedQty = challanData.partialLoading[b.id] ?? (Number(b.quantity) || 1);
+                      const cargoSummary = formatActualCargoItems(b).summary;
 
                       return (
                         <tr
@@ -944,7 +903,7 @@ export default function ChallanPage() {
                               : "hover:bg-slate-50 dark:hover:bg-slate-800/50"
                           }`}
                         >
-                          <td className="p-3 text-center" onClick={(e) => e.stopPropagation()}>
+                          <td className="p-2.5 text-center" onClick={(e) => e.stopPropagation()}>
                              <input
                               type="checkbox"
                               checked={isSelected}
@@ -952,7 +911,7 @@ export default function ChallanPage() {
                               className="rounded accent-spd-red w-4 h-4 cursor-pointer"
                             />
                           </td>
-                          <td className="p-3">
+                          <td className="p-2.5">
                             <span className="font-black font-mono text-red-600 block text-xs">
                               {b.biltyNumber}
                             </span>
@@ -963,15 +922,15 @@ export default function ChallanPage() {
                               {daysOld.text}
                             </span>
                           </td>
-                          <td className="p-3">
+                          <td className="p-2.5">
                             <span className="font-semibold block text-slate-800 dark:text-slate-200">
                               {b.origin} → {b.destination}
                             </span>
                             <span className="text-[10px] text-slate-400">{b.warehouse || b.origin || "Origin Hub"}</span>
                           </td>
-                          <td className="p-3">
+                          <td className="p-2.5">
                             <span className="font-semibold block text-slate-800 dark:text-slate-200">
-                              {b.packageDetails || b.description || "General Cargo"}
+                              {cargoSummary}
                             </span>
                             <div className="flex items-center gap-1.5 mt-0.5 flex-wrap" onClick={(e) => e.stopPropagation()}>
                               <span className="text-[10px] text-slate-500">
@@ -1157,6 +1116,57 @@ export default function ChallanPage() {
                   onChange={(val) => setChallanData({ ...challanData, destination: val })}
                   options={PAKISTAN_CITIES.map((c) => ({ value: c, label: c }))}
                 />
+              </div>
+
+              {/* Multi-Booking / Loading Stations (up to 5) */}
+              <div className="col-span-1 sm:col-span-2 space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+                    Additional Booking / Loading Stops ({challanData.bookingStops.length} / 5)
+                  </Label>
+                  {challanData.bookingStops.length < 5 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setChallanData((prev) => ({
+                          ...prev,
+                          bookingStops: [...prev.bookingStops, ""],
+                        }))
+                      }
+                      className="text-[11px] font-bold text-spd-blue hover:underline"
+                    >
+                      + Add Booking Stop
+                    </button>
+                  )}
+                </div>
+                {challanData.bookingStops.map((stop, idx) => (
+                  <div key={idx} className="flex items-center gap-2">
+                    <span className="text-[10px] font-bold text-slate-400 w-14 shrink-0">
+                      Load {idx + 1}:
+                    </span>
+                    <div className="flex-1">
+                      <HybridCombobox
+                        value={stop}
+                        onChange={(val) => {
+                          const updated = [...challanData.bookingStops];
+                          updated[idx] = val;
+                          setChallanData({ ...challanData, bookingStops: updated });
+                        }}
+                        options={PAKISTAN_CITIES.map((c) => ({ value: c, label: c }))}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const updated = challanData.bookingStops.filter((_, i) => i !== idx);
+                        setChallanData({ ...challanData, bookingStops: updated });
+                      }}
+                      className="w-7 h-7 flex items-center justify-center rounded-lg bg-rose-50 text-rose-600 hover:bg-rose-100 dark:bg-rose-950/40 dark:text-rose-400 text-xs font-bold"
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
               </div>
 
               {/* Multi-Delivery Stations / Via Stops */}
@@ -1451,6 +1461,20 @@ export default function ChallanPage() {
 
                   <div className="space-y-1.5">
                     <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+                      Truck Owner Phone (Malik)
+                    </Label>
+                    <Input
+                      placeholder=""
+                      value={challanData.truckOwnerPhone}
+                      onChange={(e) =>
+                        setChallanData({ ...challanData, truckOwnerPhone: e.target.value })
+                      }
+                      className="rounded-xl h-10 text-xs font-mono"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
                       Broker Agreed Freight (PKR) *
                     </Label>
                     <Input
@@ -1551,20 +1575,18 @@ export default function ChallanPage() {
                         type="file"
                         accept="image/*"
                         className="hidden"
-                        onChange={(e) => {
+                        onChange={async (e) => {
                           const file = e.target.files?.[0];
                           if (file) {
-                            const reader = new FileReader();
-                            reader.onload = (event) => {
-                              const base64 = event.target?.result as string;
-                              if (base64) {
+                            try {
+                              const compressed = await compressImageFile(file, 1024, 0.72);
+                              if (compressed) {
                                 setChallanData((prev) => ({
                                   ...prev,
-                                  loadingPhotos: [...prev.loadingPhotos.slice(0, 3), base64],
+                                  loadingPhotos: [...prev.loadingPhotos.slice(0, 3), compressed],
                                 }));
                               }
-                            };
-                            reader.readAsDataURL(file);
+                            } catch {}
                           }
                           e.target.value = "";
                         }}

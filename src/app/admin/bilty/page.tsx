@@ -1807,9 +1807,9 @@ export default function BiltyPage() {
                   {/* Route & Hub */}
                   <div className="flex items-center justify-between text-xs font-bold text-slate-800 dark:text-slate-200">
                     <div className="flex items-center gap-1.5">
-                      <span className="font-black">{c.origin || "-"}</span>
+                      <span className="font-bold text-slate-900 dark:text-white">{c.origin || "-"}</span>
                       <span className="text-slate-400">&rarr;</span>
-                      <span className="font-black text-spd-blue">{c.destination || "-"}</span>
+                      <span className="font-bold text-slate-900 dark:text-white">{c.destination || "-"}</span>
                     </div>
                     <span
                       className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
@@ -1854,6 +1854,13 @@ export default function BiltyPage() {
                           <span className="text-slate-400 font-normal">Cargo: </span>
                           <span className="font-semibold text-slate-700 dark:text-slate-300">{cargoDesc}</span> ({pkgsCount} pkgs &bull; {cargoWeight})
                         </p>
+                        {(c.salesTaxBillNumber || c.invoiceNumber || c.invoice_number) && (
+                          <div className="pt-0.5 flex flex-wrap gap-1">
+                            <span className="text-[9.5px] font-mono font-bold px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                              ST Bill: {c.salesTaxBillNumber || c.invoiceNumber || c.invoice_number}
+                            </span>
+                          </div>
+                        )}
                       </div>
                     );
                   })()}
@@ -1980,19 +1987,19 @@ export default function BiltyPage() {
           </div>
 
           {/* DESKTOP TABLE VIEW (>= 768px) */}
-          <div className="hidden md:block rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm">
-            <div className="overflow-x-auto overflow-y-visible scrollbar-thin">
-              <Table className="min-w-[1100px]">
+          <div className="hidden md:block rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm overflow-hidden">
+            <div className="overflow-x-auto scrollbar-thin">
+              <Table className="w-full table-auto">
                 <TableHeader className="bg-slate-50/70 dark:bg-slate-800/50">
                   <TableRow>
-                    <TableHead className="text-xs font-bold whitespace-nowrap">Bilty # / Order / BL #</TableHead>
-                    <TableHead className="text-xs font-bold whitespace-nowrap">Booking Date</TableHead>
-                    <TableHead className="text-xs font-bold whitespace-nowrap">Sender & Receiver</TableHead>
-                    <TableHead className="text-xs font-bold whitespace-nowrap">Route, Hub & Priority</TableHead>
-                    <TableHead className="text-xs font-bold whitespace-nowrap">Cargo Items & Pkgs</TableHead>
-                    <TableHead className="text-xs font-bold whitespace-nowrap">Gross Weight & CBM</TableHead>
-                    <TableHead className="text-xs font-bold whitespace-nowrap">Total Freight & Terms</TableHead>
-                    <TableHead className="text-xs font-bold text-right whitespace-nowrap">Actions</TableHead>
+                    <TableHead className="text-xs font-bold">Bilty # / Order / BL #</TableHead>
+                    <TableHead className="text-xs font-bold">Booking Date</TableHead>
+                    <TableHead className="text-xs font-bold">Sender &amp; Receiver</TableHead>
+                    <TableHead className="text-xs font-bold">Route, Hub &amp; Priority</TableHead>
+                    <TableHead className="text-xs font-bold">Cargo Items &amp; Pkgs</TableHead>
+                    <TableHead className="text-xs font-bold">Weight &amp; CBM</TableHead>
+                    <TableHead className="text-xs font-bold">Total Freight &amp; Terms</TableHead>
+                    <TableHead className="text-xs font-bold text-right">Actions</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -2021,7 +2028,7 @@ export default function BiltyPage() {
                           highlightClass(c.id) || highlightClass(c.biltyNumber)
                         )}
                       >
-                        {/* 1. Bilty # & Order # / BL # / Tracking */}
+                        {/* 1. Bilty # & Order # / BL # / Sales Tax Bill # / Tracking */}
                         <TableCell className="py-2.5">
                           <div>
                             <Link
@@ -2031,9 +2038,9 @@ export default function BiltyPage() {
                             >
                               {c.biltyNumber || c.id || "-"}
                             </Link>
-                            {(c.invoiceNumber || c.invoice_number) && (
+                            {(c.salesTaxBillNumber || c.invoiceNumber || c.invoice_number) && (
                               <p className="text-[10px] text-emerald-700 dark:text-emerald-400 font-mono font-bold">
-                                Inv: {c.invoiceNumber || c.invoice_number}
+                                ST Bill: {c.salesTaxBillNumber || c.invoiceNumber || c.invoice_number}
                               </p>
                             )}
                             {c.poNumber && (
@@ -2050,7 +2057,7 @@ export default function BiltyPage() {
                           </div>
                         </TableCell>
 
-                        {/* 2. Booking Date & Status under it (PDF p. 14, 15) */}
+                        {/* 2. Booking Date & Status under it */}
                         <TableCell className="py-2.5">
                           <span className="font-semibold text-slate-700 dark:text-slate-300 whitespace-nowrap block">
                             {c.bookingDate ? formatDate(c.bookingDate) : c.date ? formatDate(c.date) : "-"}
@@ -2069,7 +2076,7 @@ export default function BiltyPage() {
 
                         {/* 3. Sender & Receiver (Billed party bolded, phones hidden) */}
                         <TableCell className="py-2.5">
-                          <div className="space-y-1 max-w-[210px]">
+                          <div className="space-y-1 max-w-[200px]">
                             <div className="flex items-center gap-1.5">
                               <span className={cn(
                                 "truncate",
@@ -2106,13 +2113,13 @@ export default function BiltyPage() {
                           </div>
                         </TableCell>
 
-                        {/* 4. Origin ➔ Destination, Priority & Accurate Status Workflow Badge */}
+                        {/* 4. Origin ➔ Destination (uniform styling), Priority & Hub */}
                         <TableCell className="py-2.5">
                           <div>
-                            <div className="flex items-center gap-1.5 font-bold text-slate-800 dark:text-slate-200">
+                            <div className="flex items-center gap-1.5 font-bold text-slate-900 dark:text-white">
                               <span>{c.origin || "-"}</span>
                               <span className="text-slate-400">&rarr;</span>
-                              <span className="text-spd-blue">{c.destination || "-"}</span>
+                              <span>{c.destination || "-"}</span>
                             </div>
                             <div className="flex items-center gap-1 mt-1 flex-wrap">
                               {c.dispatchMode === "Urgent" ? (

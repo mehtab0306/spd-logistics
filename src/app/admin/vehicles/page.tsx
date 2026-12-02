@@ -59,6 +59,94 @@ export default function VehiclesPage() {
   const [statusFilter, setStatusFilter] = useState("");
 
   const [selectedVehicle, setSelectedVehicle] = useState<any>(null);
+  const [accountTab, setAccountTab] = useState<"TRIPS" | "EXPENSES" | "BILTIES" | "SPECS">("TRIPS");
+  const [vehAccData, setVehAccData] = useState<any>({ trips: [], expenses: [], summary: {} });
+  const [loadingAcc, setLoadingAcc] = useState(false);
+  const [tripForm, setTripForm] = useState({
+    date: new Date().toISOString().slice(0, 10),
+    challanNumber: "",
+    route: "",
+    grossEarnings: "",
+    dieselLiters: "",
+    dieselCost: "",
+    tollCost: "",
+    bhattaCost: "",
+    otherCost: "",
+  });
+  const [expenseForm, setExpenseForm] = useState({
+    date: new Date().toISOString().slice(0, 10),
+    category: "TYRES",
+    itemName: "",
+    supplierName: "",
+    amount: "",
+    paidAmount: "",
+  });
+
+  const loadVehicleAccounting = async (vId: string) => {
+    setLoadingAcc(true);
+    try {
+      const res = await fetch(`/api/admin/vehicle-accounting?vehicleId=${encodeURIComponent(vId)}`);
+      const json = await res.json();
+      if (json.success && json.data) {
+        setVehAccData(json.data);
+      }
+    } catch {}
+    setLoadingAcc(false);
+  };
+
+  const handleOpenVehicleAccounts = (v: any) => {
+    setSelectedVehicle(v);
+    setAccountTab("TRIPS");
+    loadVehicleAccounting(v.id);
+  };
+
+  const handleSaveTripSettlement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedVehicle || !tripForm.route.trim()) return;
+    const res = await fetch("/api/admin/vehicle-accounting", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ vehicleId: selectedVehicle.id, recordType: "TRIP", ...tripForm }),
+    });
+    const json = await res.json().catch(() => null);
+    if (json?.success) {
+      setTripForm({
+        date: new Date().toISOString().slice(0, 10),
+        challanNumber: "",
+        route: "",
+        grossEarnings: "",
+        dieselLiters: "",
+        dieselCost: "",
+        tollCost: "",
+        bhattaCost: "",
+        otherCost: "",
+      });
+      loadVehicleAccounting(selectedVehicle.id);
+    }
+  };
+
+  const handleSaveVehicleExpense = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedVehicle || !expenseForm.itemName.trim() || !expenseForm.amount) return;
+    const res = await fetch("/api/admin/vehicle-accounting", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ vehicleId: selectedVehicle.id, recordType: "EXPENSE", ...expenseForm }),
+    });
+    const json = await res.json().catch(() => null);
+    if (json?.success) {
+      setExpenseForm({
+        date: new Date().toISOString().slice(0, 10),
+        category: "TYRES",
+        itemName: "",
+        supplierName: "",
+        amount: "",
+        paidAmount: "",
+      });
+      loadVehicleAccounting(selectedVehicle.id);
+    }
+  };
+
   const [historySearch, setHistorySearch] = useState("");
   const [historyStatusFilter, setHistoryStatusFilter] = useState("");
 
@@ -110,61 +198,6 @@ export default function VehiclesPage() {
       if (search) params.append("search", search);
       if (statusFilter) params.append("status", statusFilter);
 
-      // 1. Direct Live Supabase Cloud Database Query
-      if (isSupabaseConfigured) {
-        try {
-          const { data, error } = await supabase
-            .from("vehicles")
-            .select("*")
-            .order("created_at", { ascending: false });
-
-          if (!error && Array.isArray(data)) {
-            const mapped = data.map((sv: any) => ({
-              id: sv.id,
-              vehicleNumber: sv.vehicle_number || sv.registration_number,
-              registrationNumber: sv.registration_number || sv.vehicle_number,
-              type: sv.vehicle_type || "22-Wheeler Container Carrier",
-              vehicleType: sv.vehicle_type || "22-Wheeler Container Carrier",
-              capacity: sv.capacity ? (String(sv.capacity).toLowerCase().includes("ton") ? sv.capacity : `${sv.capacity} Tons`) : "N/A",
-              status: sv.status || "AVAILABLE",
-              driverName: sv.driver_name,
-              driverPhone: sv.driver_phone,
-              driver: sv.driver_name ? { name: sv.driver_name, phone: sv.driver_phone } : undefined,
-              createdAt: sv.created_at,
-              ...sv,
-            }));
-
-            // Sync to local storage mirror
-            if (typeof window !== "undefined") {
-              try {
-                localStorage.setItem("spd_vehicles", JSON.stringify(mapped));
-                localStorage.setItem("spd_local_vehicles", JSON.stringify(mapped));
-              } catch {}
-            }
-
-            let filtered = mapped;
-            if (search.trim()) {
-              const q = search.trim().toLowerCase();
-              filtered = filtered.filter(
-                (v) =>
-                  v.vehicleNumber?.toLowerCase().includes(q) ||
-                  v.registrationNumber?.toLowerCase().includes(q) ||
-                  v.driver_name?.toLowerCase().includes(q)
-              );
-            }
-            if (statusFilter) {
-              filtered = filtered.filter((v) => v.status === statusFilter);
-            }
-
-            setVehicles(filtered);
-            setLoading(false);
-            return;
-          }
-        } catch (sbErr) {
-          console.warn("Supabase vehicles fetch error:", sbErr);
-        }
-      }
-
       let apiList: any[] = [];
       try {
         const res = await fetch(`/api/admin/vehicles?${params.toString()}`);
@@ -174,6 +207,33 @@ export default function VehiclesPage() {
         }
       } catch (err) {
         console.warn("API vehicle fetch error:", err);
+      }
+
+      if (apiList.length === 0 && isSupabaseConfigured) {
+        try {
+          const { data, error } = await supabase
+            .from("vehicles")
+            .select("*")
+            .order("created_at", { ascending: false });
+          if (!error && Array.isArray(data)) {
+            apiList = data.map((sv: any) => ({
+              ...sv,
+              id: sv.id,
+              vehicleNumber: sv.vehicle_number || sv.registration_number,
+              registrationNumber: sv.registration_number || sv.vehicle_number,
+              vehicleType: sv.vehicle_type || sv.type || "Heavy Truck",
+              capacity: sv.capacity || "",
+              status: sv.status || "AVAILABLE",
+              createdAt: sv.created_at,
+            }));
+          }
+        } catch {}
+      }
+
+      if (apiList.length > 0 && typeof window !== "undefined") {
+        try {
+          localStorage.setItem("spd_vehicles", JSON.stringify(apiList));
+        } catch {}
       }
 
       // Fallback merge
@@ -550,7 +610,10 @@ export default function VehiclesPage() {
                     <p className="text-[10px] text-slate-400">{v.make} {v.model} ({v.year || "N/A"})</p>
                   </TableCell>
                   <TableCell className="text-xs font-bold text-slate-900 dark:text-white">
-                    {v.capacity ? `${v.capacity} Tons` : "N/A"}
+                    <span className="block">{v.authorizedCapacity || v.capacity ? `${v.authorizedCapacity || v.capacity} Tons` : "N/A"}</span>
+                    {v.loadedCapacity && (
+                      <span className="text-[10px] text-slate-500 font-normal block">Loaded: {v.loadedCapacity} T</span>
+                    )}
                   </TableCell>
                   <TableCell>
                     {v.driver ? (
@@ -568,9 +631,9 @@ export default function VehiclesPage() {
                     <div className="space-y-0.5">
                       <p className="text-xs font-semibold text-slate-700 dark:text-slate-300 flex items-center gap-1">
                         <MapPin className="w-3 h-3 text-spd-red" />
-                        {v.currentLocation || "Lahore Terminal"}
+                        {v.currentLocation || "Hub"}
                       </p>
-                      <p className="text-[10px] text-slate-400">{v.route || "National Highway"}</p>
+                      <p className="text-[10px] text-slate-400">{v.currentRoute || v.route || "National Highway"}</p>
                     </div>
                   </TableCell>
                   <TableCell>
@@ -578,7 +641,7 @@ export default function VehiclesPage() {
                       className={`text-[10px] px-2.5 py-1 rounded-full font-bold ${
                         v.status === "AVAILABLE"
                           ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400"
-                          : v.status === "ASSIGNED" || v.status === "ON_TRIP"
+                          : v.status === "ASSIGNED" || v.status === "ON_TRIP" || v.status === "IN_TRANSIT"
                           ? "bg-blue-100 text-spd-blue dark:bg-blue-950/60 dark:text-blue-400"
                           : "bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-400"
                       }`}
@@ -591,35 +654,21 @@ export default function VehiclesPage() {
                       <Button
                         variant="outline"
                         size="sm"
-                        onClick={() => setSelectedVehicle(v)}
+                        onClick={() => handleOpenVehicleAccounts(v)}
                         className="h-8 px-2.5 rounded-lg text-xs font-bold gap-1.5 border-spd-blue/30 text-spd-blue hover:bg-spd-blue/10"
-                        title="View Vehicle Account & Bilty History"
+                        title="Open Vehicle Accounts, Trip Settlement & Maintenance"
                       >
                         <FileText className="w-3.5 h-3.5" />
-                        <span>Account & Bilties</span>
-                        {v.consignments?.length > 0 && (
-                          <span className="ml-1 px-1.5 py-0.2 rounded-full text-[10px] bg-spd-blue text-white font-bold">
-                            {v.consignments.length}
-                          </span>
-                        )}
+                        <span>Accounts</span>
                       </Button>
                       <Button
                         variant="ghost"
                         size="icon"
                         onClick={() => router.push(`/admin/vehicles/${v.id}/edit`)}
                         className="h-8 w-8 text-blue-600 hover:text-blue-800 hover:bg-blue-50 dark:hover:bg-blue-950/40 rounded-lg"
-                        title="Edit vehicle details"
+                        title="Edit vehicle details & specs"
                       >
                         <Edit className="w-4 h-4" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        onClick={() => setDeleteVehicle(v)}
-                        className="h-8 w-8 text-rose-500 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg"
-                        title="Delete vehicle from fleet"
-                      >
-                        <Trash2 className="w-4 h-4" />
                       </Button>
                     </div>
                   </TableCell>
@@ -630,7 +679,7 @@ export default function VehiclesPage() {
         </div>
       )}
 
-      {/* VEHICLE ACCOUNT & BILTY HISTORY MODAL */}
+      {/* VEHICLE ACCOUNTS, TRIP SETTLEMENT, MAINTENANCE & HISTORY MODAL */}
       <Dialog
         open={!!selectedVehicle}
         onOpenChange={() => {
@@ -639,184 +688,359 @@ export default function VehiclesPage() {
           setHistoryStatusFilter("");
         }}
       >
-        <DialogContent className="max-w-4xl max-h-[88vh] flex flex-col rounded-2xl p-6 bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 overflow-hidden">
-          <DialogHeader className="border-b pb-4 shrink-0 print:hidden">
+        <DialogContent className="max-w-4xl max-h-[90vh] flex flex-col rounded-2xl p-6 bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 overflow-hidden">
+          <DialogHeader className="border-b pb-3 shrink-0 print:hidden">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <DialogTitle className="text-xl font-black text-slate-900 dark:text-white flex items-center gap-2">
                   <Truck className="w-5 h-5 text-spd-blue" />
-                  Vehicle Account & Bilty History: {selectedVehicle?.vehicleNumber}
+                  Vehicle Accounts — {selectedVehicle?.vehicleNumber}
                 </DialogTitle>
                 <DialogDescription className="text-xs text-slate-500 mt-1">
-                  {selectedVehicle?.vehicleType} &bull; {selectedVehicle?.make || ""} {selectedVehicle?.model || ""} &bull; Capacity: {selectedVehicle?.capacity ? `${selectedVehicle.capacity} Tons` : "N/A"} &bull; Route: {selectedVehicle?.route || "Nationwide"}
+                  {selectedVehicle?.vehicleType} &bull; {selectedVehicle?.make || ""} {selectedVehicle?.model || ""} &bull; Location: {selectedVehicle?.currentLocation || "Hub"} &bull; Route: {selectedVehicle?.currentRoute || selectedVehicle?.route || "Nationwide"}
                 </DialogDescription>
               </div>
-              <div className="flex items-center gap-2">
-                <span
-                  className={`text-xs px-3 py-1 rounded-full font-bold self-start sm:self-auto ${
-                    selectedVehicle?.status === "AVAILABLE"
-                      ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400"
-                      : selectedVehicle?.status === "ASSIGNED" || selectedVehicle?.status === "ON_TRIP"
-                      ? "bg-blue-100 text-spd-blue dark:bg-blue-950/60 dark:text-blue-400"
-                      : "bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-400"
-                  }`}
-                >
-                  {selectedVehicle?.status}
+              <span className="text-xs px-3 py-1 rounded-full font-bold bg-blue-50 text-spd-blue border border-blue-200">
+                {selectedVehicle?.status}
+              </span>
+            </div>
+
+            {/* Summary KPIs */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mt-3 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+              <div className="bg-emerald-50 dark:bg-emerald-950/40 p-2 rounded-xl">
+                <span className="text-[10px] uppercase font-bold text-emerald-700 block">Trip Earnings</span>
+                <span className="font-mono font-black text-emerald-700 text-sm">
+                  {formatCurrency(vehAccData.summary?.totalTripEarnings || 0)}
+                </span>
+              </div>
+              <div className="bg-rose-50 dark:bg-rose-950/40 p-2 rounded-xl">
+                <span className="text-[10px] uppercase font-bold text-rose-700 block">Diesel &amp; Road Costs</span>
+                <span className="font-mono font-black text-rose-700 text-sm">
+                  {formatCurrency(vehAccData.summary?.totalTripCosts || 0)}
+                </span>
+              </div>
+              <div className="bg-blue-50 dark:bg-blue-950/40 p-2 rounded-xl">
+                <span className="text-[10px] uppercase font-bold text-spd-blue block">Net Trip Balance</span>
+                <span className="font-mono font-black text-spd-blue text-sm">
+                  {formatCurrency(vehAccData.summary?.netTripResult || 0)}
+                </span>
+              </div>
+              <div className="bg-amber-50 dark:bg-amber-950/40 p-2 rounded-xl">
+                <span className="text-[10px] uppercase font-bold text-amber-700 block">Tyres / Parts Credit Due</span>
+                <span className="font-mono font-black text-amber-700 text-sm">
+                  {formatCurrency(vehAccData.summary?.totalMaintenanceCreditPending || 0)}
                 </span>
               </div>
             </div>
 
-            {/* Quick Metrics Bar */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-4 pt-3 border-t border-slate-100 dark:border-slate-800">
-              <div className="bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-xl">
-                <p className="text-[10px] uppercase font-bold text-slate-400">Total Bilties</p>
-                <p className="text-base font-black text-slate-900 dark:text-white">
-                  {selectedVehicle?.consignments?.length || 0}
-                </p>
-              </div>
-              <div className="bg-emerald-50 dark:bg-emerald-950/40 p-2.5 rounded-xl">
-                <p className="text-[10px] uppercase font-bold text-emerald-600 dark:text-emerald-400">Delivered</p>
-                <p className="text-base font-black text-emerald-700 dark:text-emerald-300">
-                  {selectedVehicle?.consignments?.filter((c: any) => c.shipmentStatus === 'DELIVERED').length || 0}
-                </p>
-              </div>
-              <div className="bg-blue-50 dark:bg-blue-950/40 p-2.5 rounded-xl">
-                <p className="text-[10px] uppercase font-bold text-spd-blue dark:text-blue-400">Active / In-Transit</p>
-                <p className="text-base font-black text-spd-blue dark:text-blue-300">
-                  {selectedVehicle?.consignments?.filter((c: any) => c.shipmentStatus !== 'DELIVERED' && c.shipmentStatus !== 'CANCELLED').length || 0}
-                </p>
-              </div>
-              <div className="bg-amber-50 dark:bg-amber-950/40 p-2.5 rounded-xl">
-                <p className="text-[10px] uppercase font-bold text-amber-600 dark:text-amber-400">Total Freight</p>
-                <p className="text-base font-black text-amber-700 dark:text-amber-300">
-                  {formatCurrency(selectedVehicle?.consignments?.reduce((sum: number, c: any) => sum + (c.totalAmount || 0), 0) || 0)}
-                </p>
-              </div>
-            </div>
-
-            {/* Filter & Search Bar */}
-            <div className="flex flex-col sm:flex-row gap-2 mt-3">
-              <div className="relative flex-1">
-                <Search className="w-3.5 h-3.5 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                <Input
-                  placeholder="Search by Bilty #, sender, receiver, driver, route..."
-                  value={historySearch}
-                  onChange={(e) => setHistorySearch(e.target.value)}
-                  className="pl-8 h-9 text-xs rounded-xl"
-                />
-              </div>
-              <select
-                value={historyStatusFilter}
-                onChange={(e) => setHistoryStatusFilter(e.target.value)}
-                className="h-9 px-3 rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs font-semibold"
-              >
-                <option value="">All Statuses</option>
-                <option value="BOOKING_RECEIVED">Booking Received</option>
-                <option value="PICKUP_PENDING">Pickup Pending</option>
-                <option value="PICKED_UP">Picked Up</option>
-                <option value="IN_TRANSIT">In Transit</option>
-                <option value="DRIVER_ON_THE_WAY">Driver On The Way</option>
-                <option value="OUT_FOR_DELIVERY">Out For Delivery</option>
-                <option value="DELIVERED">Delivered</option>
-                <option value="CANCELLED">Cancelled</option>
-              </select>
+            {/* Tabs */}
+            <div className="flex items-center gap-1.5 pt-2 flex-wrap">
+              {(
+                [
+                  { id: "TRIPS", label: "Trip Settlements" },
+                  { id: "EXPENSES", label: "Tyres / Spare Parts / Credit" },
+                  { id: "SPECS", label: "Technical Specs & Docs" },
+                  { id: "BILTIES", label: `Bilty History (${selectedVehicle?.consignments?.length || 0})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setAccountTab(tab.id)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors ${
+                    accountTab === tab.id
+                      ? "bg-spd-blue text-white"
+                      : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
           </DialogHeader>
 
-          {/* Consignments List (Screen-only) */}
-          <div className="flex-1 overflow-y-auto pt-2 print:hidden">
-            {(() => {
+          <div className="flex-1 overflow-y-auto pt-3 space-y-4 print:hidden">
+            {accountTab === "TRIPS" && (
+              <div className="space-y-4">
+                <form onSubmit={handleSaveTripSettlement} className="p-3 rounded-xl border bg-slate-50 dark:bg-slate-800/40 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                  <Input
+                    type="date"
+                    value={tripForm.date}
+                    onChange={(e) => setTripForm({ ...tripForm, date: e.target.value })}
+                    className="h-9 text-xs rounded-xl bg-white dark:bg-slate-900"
+                  />
+                  <Input
+                    placeholder="Challan #"
+                    value={tripForm.challanNumber}
+                    onChange={(e) => setTripForm({ ...tripForm, challanNumber: e.target.value })}
+                    className="h-9 text-xs rounded-xl bg-white dark:bg-slate-900"
+                  />
+                  <Input
+                    required
+                    placeholder="Route (e.g. KHI -> LHR) *"
+                    value={tripForm.route}
+                    onChange={(e) => setTripForm({ ...tripForm, route: e.target.value })}
+                    className="h-9 text-xs rounded-xl bg-white dark:bg-slate-900 sm:col-span-2"
+                  />
+                  <Input
+                    type="number"
+                    placeholder="Trip Earnings (PKR)"
+                    value={tripForm.grossEarnings}
+                    onChange={(e) => setTripForm({ ...tripForm, grossEarnings: e.target.value })}
+                    className="h-9 text-xs rounded-xl bg-white dark:bg-slate-900"
+                  />
+                  <Input
+                    type="number"
+                    placeholder="Diesel Litres"
+                    value={tripForm.dieselLiters}
+                    onChange={(e) => setTripForm({ ...tripForm, dieselLiters: e.target.value })}
+                    className="h-9 text-xs rounded-xl bg-white dark:bg-slate-900"
+                  />
+                  <Input
+                    type="number"
+                    placeholder="Diesel Cost (PKR)"
+                    value={tripForm.dieselCost}
+                    onChange={(e) => setTripForm({ ...tripForm, dieselCost: e.target.value })}
+                    className="h-9 text-xs rounded-xl bg-white dark:bg-slate-900"
+                  />
+                  <Input
+                    type="number"
+                    placeholder="Toll / Police (PKR)"
+                    value={tripForm.tollCost}
+                    onChange={(e) => setTripForm({ ...tripForm, tollCost: e.target.value })}
+                    className="h-9 text-xs rounded-xl bg-white dark:bg-slate-900"
+                  />
+                  <Input
+                    type="number"
+                    placeholder="Driver Bhatta (PKR)"
+                    value={tripForm.bhattaCost}
+                    onChange={(e) => setTripForm({ ...tripForm, bhattaCost: e.target.value })}
+                    className="h-9 text-xs rounded-xl bg-white dark:bg-slate-900"
+                  />
+                  <Input
+                    type="number"
+                    placeholder="Other Expense (PKR)"
+                    value={tripForm.otherCost}
+                    onChange={(e) => setTripForm({ ...tripForm, otherCost: e.target.value })}
+                    className="h-9 text-xs rounded-xl bg-white dark:bg-slate-900"
+                  />
+                  <Button type="submit" size="sm" className="h-9 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold sm:col-span-2">
+                    + Record Trip Settlement
+                  </Button>
+                </form>
+
+                {loadingAcc ? (
+                  <p className="text-xs text-slate-400">Loading trips...</p>
+                ) : (vehAccData.trips || []).length === 0 ? (
+                  <p className="text-xs text-slate-400 italic text-center py-4">No trip settlement entries recorded yet.</p>
+                ) : (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead className="text-[11px] font-bold">Date / Challan</TableHead>
+                        <TableHead className="text-[11px] font-bold">Route</TableHead>
+                        <TableHead className="text-[11px] font-bold text-right">Earnings</TableHead>
+                        <TableHead className="text-[11px] font-bold text-right">Diesel</TableHead>
+                        <TableHead className="text-[11px] font-bold text-right">Toll/Bhatta/Other</TableHead>
+                        <TableHead className="text-[11px] font-bold text-right">Net</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {vehAccData.trips.map((t: any) => (
+                        <TableRow key={t.id} className="text-xs">
+                          <TableCell className="font-mono">{t.date} {t.challanNumber ? `• #${t.challanNumber}` : ""}</TableCell>
+                          <TableCell className="font-semibold">{t.route}</TableCell>
+                          <TableCell className="text-right font-mono text-emerald-600">{formatCurrency(t.grossEarnings || 0)}</TableCell>
+                          <TableCell className="text-right font-mono">{t.dieselLiters ? `${t.dieselLiters}L • ` : ""}{formatCurrency(t.dieselCost || 0)}</TableCell>
+                          <TableCell className="text-right font-mono">{formatCurrency((t.tollCost || 0) + (t.bhattaCost || 0) + (t.otherCost || 0))}</TableCell>
+                          <TableCell className="text-right font-mono font-black">{formatCurrency(t.netBalance || 0)}</TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
+              </div>
+            )}
+
+            {accountTab === "EXPENSES" && (
+              <div className="space-y-4">
+                <form onSubmit={handleSaveVehicleExpense} className="p-3 rounded-xl border bg-slate-50 dark:bg-slate-800/40 grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+                  <Input
+                    type="date"
+                    value={expenseForm.date}
+                    onChange={(e) => setExpenseForm({ ...expenseForm, date: e.target.value })}
+                    className="h-9 text-xs rounded-xl bg-white dark:bg-slate-900"
+                  />
+                  <select
+                    value={expenseForm.category}
+                    onChange={(e) => setExpenseForm({ ...expenseForm, category: e.target.value })}
+                    className="h-9 px-2 rounded-xl border bg-white dark:bg-slate-900 text-xs font-semibold"
+                  >
+                    <option value="TYRES">Tyres / Tube</option>
+                    <option value="SPARE_PARTS">Spare Parts</option>
+                    <option value="OIL_SERVICE">Engine / Gear / Diff Oil</option>
+                    <option value="CREDIT_PURCHASE">Credit Purchase (Udhaar)</option>
+                    <option value="WORKSHOP">Workshop / Mechanic</option>
+                  </select>
+                  <Input
+                    required
+                    placeholder="Item / Work Description *"
+                    value={expenseForm.itemName}
+                    onChange={(e) => setExpenseForm({ ...expenseForm, itemName: e.target.value })}
+                    className="h-9 text-xs rounded-xl bg-white dark:bg-slate-900"
+                  />
+                  <Input
+                    placeholder="Supplier / Vendor Shop"
+                    value={expenseForm.supplierName}
+                    onChange={(e) => setExpenseForm({ ...expenseForm, supplierName: e.target.value })}
+                    className="h-9 text-xs rounded-xl bg-white dark:bg-slate-900"
+                  />
+                  <Input
+                    type="number"
+                    required
+                    placeholder="Total Bill (PKR) *"
+                    value={expenseForm.amount}
+                    onChange={(e) => setExpenseForm({ ...expenseForm, amount: e.target.value })}
+                    className="h-9 text-xs rounded-xl bg-white dark:bg-slate-900"
+                  />
+                  <div className="flex gap-2">
+                    <Input
+                      type="number"
+                      placeholder="Paid Now"
+                      value={expenseForm.paidAmount}
+                      onChange={(e) => setExpenseForm({ ...expenseForm, paidAmount: e.target.value })}
+                      className="h-9 text-xs rounded-xl bg-white dark:bg-slate-900 flex-1"
+                    />
+                    <Button type="submit" size="sm" className="h-9 rounded-xl bg-spd-blue hover:bg-blue-700 text-white text-xs font-bold">
+                      + Add
+                    </Button>
+                  </div>
+                </form>
+
+                {(vehAccData.expenses || []).length === 0 ? (
+                  <p className="text-xs text-slate-400 italic text-center py-4">No tyre, oil, spare parts, or credit purchases logged yet.</p>
+                ) : (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead className="text-[11px] font-bold">Date</TableHead>
+                        <TableHead className="text-[11px] font-bold">Category</TableHead>
+                        <TableHead className="text-[11px] font-bold">Item / Supplier</TableHead>
+                        <TableHead className="text-[11px] font-bold text-right">Bill</TableHead>
+                        <TableHead className="text-[11px] font-bold text-right">Paid</TableHead>
+                        <TableHead className="text-[11px] font-bold text-right">Credit Due</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {vehAccData.expenses.map((ex: any) => (
+                        <TableRow key={ex.id} className="text-xs">
+                          <TableCell className="font-mono">{ex.date}</TableCell>
+                          <TableCell className="font-bold">{ex.category}</TableCell>
+                          <TableCell>
+                            <span className="font-semibold block">{ex.itemName}</span>
+                            {ex.supplierName && <span className="text-[10px] text-slate-500">{ex.supplierName}</span>}
+                          </TableCell>
+                          <TableCell className="text-right font-mono">{formatCurrency(ex.amount || 0)}</TableCell>
+                          <TableCell className="text-right font-mono text-emerald-600">{formatCurrency(ex.paidAmount || 0)}</TableCell>
+                          <TableCell className="text-right font-mono font-bold text-rose-600">{formatCurrency(ex.creditDue || 0)}</TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                )}
+              </div>
+            )}
+
+            {accountTab === "SPECS" && (
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border text-xs">
+                  <div>
+                    <span className="text-[10px] uppercase font-bold text-slate-400 block">Diesel Avg (km/L)</span>
+                    <span className="font-bold">{selectedVehicle?.fuelConsumptionKmPerLiter || "N/A"}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] uppercase font-bold text-slate-400 block">Dual Tank Capacity</span>
+                    <span className="font-bold">{selectedVehicle?.dualTankLiters ? `${selectedVehicle.dualTankLiters} L` : "N/A"}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] uppercase font-bold text-slate-400 block">Tyre Size</span>
+                    <span className="font-bold">{selectedVehicle?.tyreSize || "N/A"}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] uppercase font-bold text-slate-400 block">Authorized / Loaded</span>
+                    <span className="font-bold">{selectedVehicle?.authorizedCapacity || selectedVehicle?.capacity || "N/A"} / {selectedVehicle?.loadedCapacity || "—"}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] uppercase font-bold text-slate-400 block">Engine Oil</span>
+                    <span className="font-bold">{selectedVehicle?.engineOilSpec || "N/A"}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] uppercase font-bold text-slate-400 block">Gear Oil</span>
+                    <span className="font-bold">{selectedVehicle?.gearOilSpec || "N/A"}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] uppercase font-bold text-slate-400 block">Diff Oil</span>
+                    <span className="font-bold">{selectedVehicle?.diffOilSpec || "N/A"}</span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] uppercase font-bold text-slate-400 block">Synced Location</span>
+                    <span className="font-bold text-spd-red">{selectedVehicle?.currentLocation || "Hub"}</span>
+                  </div>
+                </div>
+                {Array.isArray(selectedVehicle?.documentPhotos) && selectedVehicle.documentPhotos.length > 0 && (
+                  <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                    {selectedVehicle.documentPhotos.map((src: string, idx: number) => (
+                      <div key={idx} className="rounded-xl overflow-hidden border h-20 bg-slate-100">
+                        <img src={src} alt={`Vehicle Doc ${idx + 1}`} className="w-full h-full object-cover" />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {accountTab === "BILTIES" && (() => {
               const list = (selectedVehicle?.consignments || []).filter((c: any) => {
                 const matchesSearch = !historySearch ||
                   c.biltyNumber?.toLowerCase().includes(historySearch.toLowerCase()) ||
-                  c.trackingId?.toLowerCase().includes(historySearch.toLowerCase()) ||
                   c.senderName?.toLowerCase().includes(historySearch.toLowerCase()) ||
-                  c.receiverName?.toLowerCase().includes(historySearch.toLowerCase()) ||
-                  c.driverName?.toLowerCase().includes(historySearch.toLowerCase()) ||
-                  c.origin?.toLowerCase().includes(historySearch.toLowerCase()) ||
-                  c.destination?.toLowerCase().includes(historySearch.toLowerCase());
+                  c.receiverName?.toLowerCase().includes(historySearch.toLowerCase());
                 const matchesStatus = !historyStatusFilter || c.shipmentStatus === historyStatusFilter;
                 return matchesSearch && matchesStatus;
               });
 
               if (list.length === 0) {
                 return (
-                  <div className="py-12 text-center">
-                    <Package className="w-10 h-10 mx-auto text-slate-300 dark:text-slate-600 mb-2" />
+                  <div className="py-10 text-center">
+                    <Package className="w-10 h-10 mx-auto text-slate-300 mb-2" />
                     <p className="text-sm font-bold text-slate-700 dark:text-slate-300">No consignments found</p>
-                    <p className="text-xs text-slate-400 mt-0.5">This vehicle currently has no matching bilty records.</p>
                   </div>
                 );
               }
 
               return (
-                <Table className="min-w-[750px]">
+                <Table className="min-w-[700px]">
                   <TableHeader className="bg-slate-50/70 dark:bg-slate-800/50">
                     <TableRow>
                       <TableHead className="text-xs font-bold">Bilty #</TableHead>
-                      <TableHead className="text-xs font-bold">Booking Date</TableHead>
+                      <TableHead className="text-xs font-bold">Date</TableHead>
                       <TableHead className="text-xs font-bold">Route</TableHead>
-                      <TableHead className="text-xs font-bold">Customer & Consignee</TableHead>
-                      <TableHead className="text-xs font-bold">Cargo & Weight</TableHead>
+                      <TableHead className="text-xs font-bold">Customer &amp; Consignee</TableHead>
+                      <TableHead className="text-xs font-bold">Weight</TableHead>
                       <TableHead className="text-xs font-bold">Freight</TableHead>
                       <TableHead className="text-xs font-bold">Status</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {list.map((c: any) => (
-                      <TableRow key={c.id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30">
-                        <TableCell>
-                          <p className="font-mono font-black text-xs text-spd-red">{c.biltyNumber}</p>
-                          <p className="text-[10px] font-mono text-slate-400">{c.trackingId}</p>
-                        </TableCell>
-                        <TableCell className="text-xs font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                          {formatDate(c.date)}
-                        </TableCell>
-                        <TableCell>
-                          <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                            {c.origin} &rarr; {c.destination}
-                          </p>
-                          <p className="text-[10px] text-slate-400">{c.driverName || "Assigned Driver"}</p>
-                        </TableCell>
-                        <TableCell>
-                          <p className="text-xs font-bold text-slate-900 dark:text-white">{c.receiverName || "Consignee"}</p>
-                          <p className="text-[10px] text-slate-400">Shipper: {c.senderName || "Valued Shipper"}</p>
-                        </TableCell>
-                        <TableCell>
-                          <p className="text-xs font-bold text-slate-900 dark:text-white">
-                            {c.weight ? `${c.weight} kg` : "N/A"}
-                          </p>
-                          <p className="text-[10px] text-slate-400">{c.quantity || 1} pkgs</p>
-                        </TableCell>
-                        <TableCell>
-                          <p className="text-xs font-black text-slate-900 dark:text-white">
-                            {formatCurrency(c.totalAmount || 0)}
-                          </p>
-                          <span
-                            className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${
-                              c.paymentStatus === 'PAID'
-                                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400'
-                                : c.paymentStatus === 'PARTIAL'
-                                ? 'bg-blue-100 text-spd-blue dark:bg-blue-950/60 dark:text-blue-400'
-                                : 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-400'
-                            }`}
-                          >
-                            {c.paymentStatus}
-                          </span>
-                        </TableCell>
-                        <TableCell>
-                          <span
-                            className={`text-[10px] px-2 py-0.5 rounded-full font-bold ${
-                              c.shipmentStatus === 'DELIVERED'
-                                ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400'
-                                : c.shipmentStatus === 'CANCELLED'
-                                ? 'bg-red-100 text-red-700 dark:bg-red-950/60 dark:text-red-400'
-                                : 'bg-blue-100 text-spd-blue dark:bg-blue-950/60 dark:text-blue-400'
-                            }`}
-                          >
-                            {c.shipmentStatus?.replace(/_/g, ' ')}
-                          </span>
-                        </TableCell>
+                      <TableRow key={c.id}>
+                        <TableCell className="font-mono font-black text-xs text-spd-red">{c.biltyNumber}</TableCell>
+                        <TableCell className="text-xs whitespace-nowrap">{formatDate(c.date)}</TableCell>
+                        <TableCell className="text-xs font-semibold">{c.origin} &rarr; {c.destination}</TableCell>
+                        <TableCell className="text-xs">{c.receiverName} ({c.senderName})</TableCell>
+                        <TableCell className="text-xs font-bold">{c.weight ? `${c.weight} kg` : "N/A"}</TableCell>
+                        <TableCell className="text-xs font-black">{formatCurrency(c.totalAmount || 0)}</TableCell>
+                        <TableCell className="text-[10px] font-bold">{c.shipmentStatus?.replace(/_/g, " ")}</TableCell>
                       </TableRow>
                     ))}
                   </TableBody>

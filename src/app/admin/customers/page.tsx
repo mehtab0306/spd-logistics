@@ -43,6 +43,7 @@ import {
   MessageSquare,
   FileText,
   X,
+  Handshake,
 } from "lucide-react";
 import { formatCurrency, formatDate, cn } from "@/lib/utils";
 import { buildWhatsAppUrl, getAdminToCustomerWhatsAppMessage } from "@/lib/whatsapp";
@@ -78,6 +79,14 @@ export default function CustomersPage() {
   const [resetPasswordCustomer, setResetPasswordCustomer] = useState<any>(null);
   const [deleteCustomer, setDeleteCustomer] = useState<any>(null);
   const [deleting, setDeleting] = useState(false);
+  const [relationshipCustomer, setRelationshipCustomer] = useState<any>(null);
+  const [relForm, setRelForm] = useState({
+    agreedRates: "",
+    paymentTerms: "Monthly Credit",
+    portalStatus: "ACTIVE",
+    accountNotes: "",
+  });
+  const [savingRel, setSavingRel] = useState(false);
   const [actionFeedback, setActionFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [newPassword, setNewPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -197,8 +206,20 @@ export default function CustomersPage() {
       if (warehouseFilter) params.append("warehouse", warehouseFilter);
       if (statusFilter) params.append("status", statusFilter);
 
-      // 1. Direct Live Supabase Cloud Database Query
-      if (isSupabaseConfigured) {
+      // 1. Primary Cloud API Query (merges Supabase customers + CUSTOMER_RELATIONS + excludes deleted)
+      let apiList: any[] = [];
+      try {
+        const res = await fetch(`/api/admin/customers?${params.toString()}`, { cache: "no-store" });
+        const data = await res.json();
+        if (data.success && Array.isArray(data.data)) {
+          apiList = data.data;
+        }
+      } catch (err) {
+        console.warn("API customer fetch error:", err);
+      }
+
+      // 2. Fallback to direct Supabase only if API returns empty
+      if (apiList.length === 0 && isSupabaseConfigured) {
         try {
           const { data, error } = await supabase
             .from("customers")
@@ -206,7 +227,7 @@ export default function CustomersPage() {
             .order("created_at", { ascending: false });
 
           if (!error && Array.isArray(data)) {
-            const mapped = data.map((r: any) => ({
+            apiList = data.map((r: any) => ({
               id: r.id,
               name: r.name,
               companyName: r.name,
@@ -220,52 +241,10 @@ export default function CustomersPage() {
               createdAt: r.created_at,
               ...r,
             }));
-
-            // Sync to local storage mirror
-            if (typeof window !== "undefined") {
-              try {
-                localStorage.setItem("spd_customers", JSON.stringify(mapped));
-                localStorage.setItem("spd_local_customers", JSON.stringify(mapped));
-              } catch {}
-            }
-
-            let filtered = mapped;
-            if (search.trim()) {
-              const q = search.trim().toLowerCase();
-              filtered = filtered.filter(
-                (c) =>
-                  c.name?.toLowerCase().includes(q) ||
-                  c.companyName?.toLowerCase().includes(q) ||
-                  c.phone?.toLowerCase().includes(q) ||
-                  c.email?.toLowerCase().includes(q) ||
-                  c.city?.toLowerCase().includes(q)
-              );
-            }
-            if (warehouseFilter) {
-              filtered = filtered.filter((c) => c.warehouse === warehouseFilter);
-            }
-            if (statusFilter) {
-              filtered = filtered.filter((c) => c.status === statusFilter);
-            }
-
-            setCustomers(filtered);
-            setLoading(false);
-            return;
           }
         } catch (sbErr) {
-          console.warn("Supabase fetch customers error:", sbErr);
+          console.warn("Supabase fetch customers fallback error:", sbErr);
         }
-      }
-
-      let apiList: any[] = [];
-      try {
-        const res = await fetch(`/api/admin/customers?${params.toString()}`);
-        const data = await res.json();
-        if (data.success && Array.isArray(data.data)) {
-          apiList = data.data;
-        }
-      } catch (err) {
-        console.warn("API customer fetch error:", err);
       }
 
       // Merge local customers + fallback
@@ -778,6 +757,49 @@ export default function CustomersPage() {
     }
   };
 
+  const openRelationshipModal = (c: any) => {
+    setRelationshipCustomer(c);
+    setRelForm({
+      agreedRates: c.agreedRates || (c.currentRate ? `Rs ${c.currentRate} (${c.rateBasis || "Per KG"})` : ""),
+      paymentTerms: c.paymentTerms || "Monthly Credit",
+      portalStatus: c.portalStatus || (c.status === "ACTIVE" ? "ACTIVE" : "SUSPENDED"),
+      accountNotes: c.accountNotes || c.notes || "",
+    });
+  };
+
+  const handleSaveRelationship = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!relationshipCustomer) return;
+    setSavingRel(true);
+    try {
+      const res = await fetch("/api/admin/accounts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "save_relationship",
+          customerId: relationshipCustomer.id,
+          agreedRates: relForm.agreedRates,
+          paymentTerms: relForm.paymentTerms,
+          portalStatus: relForm.portalStatus,
+          accountNotes: relForm.accountNotes,
+        }),
+      });
+      const data = await res.json();
+      if (!data.success) {
+        setActionFeedback({ type: "error", text: data.error || "Failed to update relationship details." });
+      } else {
+        setActionFeedback({ type: "success", text: `Saved relationship terms for ${relationshipCustomer.name}.` });
+        setRelationshipCustomer(null);
+        await fetchCustomers();
+        setTimeout(() => setActionFeedback(null), 4000);
+      }
+    } catch {
+      setActionFeedback({ type: "error", text: "Network error saving customer relationship." });
+    } finally {
+      setSavingRel(false);
+    }
+  };
+
   const handleExportExcel = () => {
     if (customers.length === 0) return;
     const data = customers.map((c) => ({
@@ -1066,11 +1088,11 @@ export default function CustomersPage() {
                       <Button
                         size="icon"
                         variant="ghost"
-                        className="h-8 w-8 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/50"
-                        title="Delete Customer"
-                        onClick={() => setDeleteCustomer(c)}
+                        className="h-8 w-8 rounded-lg text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950/50"
+                        title="Customer Relationship & Agreed Rates"
+                        onClick={() => openRelationshipModal(c)}
                       >
-                        <Trash2 className="w-4 h-4" />
+                        <Handshake className="w-4 h-4" />
                       </Button>
                     </div>
                   </TableCell>
@@ -1139,10 +1161,10 @@ export default function CustomersPage() {
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => setDeleteCustomer(viewCustomer)}
-                  className="text-xs font-bold gap-1.5 rounded-xl text-red-600 hover:bg-red-50 dark:hover:bg-red-950/50 border-red-200 dark:border-red-900/50 print:hidden"
+                  onClick={() => openRelationshipModal(viewCustomer)}
+                  className="text-xs font-bold gap-1.5 rounded-xl text-indigo-700 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 border-indigo-200 dark:border-indigo-900/50 print:hidden"
                 >
-                  <Trash2 className="w-3.5 h-3.5" /> Delete Customer
+                  <Handshake className="w-3.5 h-3.5" /> Relationship &amp; Rates
                 </Button>
               </div>
             </div>
@@ -1546,6 +1568,79 @@ export default function CustomersPage() {
         isOpen={!!monthlyBillCustomer}
         onClose={() => setMonthlyBillCustomer(null)}
       />
+
+      {/* MODAL 6: CUSTOMER RELATIONSHIP & AGREED RATES */}
+      <Dialog open={!!relationshipCustomer} onOpenChange={(open) => !savingRel && !open && setRelationshipCustomer(null)}>
+        <DialogContent className="max-w-lg rounded-2xl p-6 bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle className="text-lg font-black text-slate-900 dark:text-white flex items-center gap-2">
+              <Handshake className="w-5 h-5 text-indigo-600" />
+              Customer Relationship &amp; Rate Terms
+            </DialogTitle>
+            <DialogDescription className="text-xs text-slate-500">
+              {relationshipCustomer?.name} ({relationshipCustomer?.companyName || relationshipCustomer?.city || "Party"}) &bull; Cloud-synced across Bilty, Billing &amp; Accounts Ledger.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleSaveRelationship} className="space-y-4 mt-2">
+            <div>
+              <Label className="text-xs font-bold">Agreed Route / Weight Rates</Label>
+              <Input
+                value={relForm.agreedRates}
+                onChange={(e) => setRelForm({ ...relForm, agreedRates: e.target.value })}
+                placeholder="e.g., Karachi-Lahore Rs 18/kg | 1600/ctn"
+                className="mt-1 rounded-xl text-xs"
+              />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <Label className="text-xs font-bold">Payment / Credit Terms</Label>
+                <select
+                  value={relForm.paymentTerms}
+                  onChange={(e) => setRelForm({ ...relForm, paymentTerms: e.target.value })}
+                  className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-semibold"
+                >
+                  <option value="Advance / Cash">Advance / Cash</option>
+                  <option value="To-Pay on Delivery">To-Pay on Delivery</option>
+                  <option value="15 Days Credit">15 Days Credit</option>
+                  <option value="Monthly Credit">Monthly Credit</option>
+                  <option value="Monthly Sales Tax Bill">Monthly Sales Tax Bill</option>
+                </select>
+              </div>
+              <div>
+                <Label className="text-xs font-bold">Customer Portal Status</Label>
+                <select
+                  value={relForm.portalStatus}
+                  onChange={(e) => setRelForm({ ...relForm, portalStatus: e.target.value })}
+                  className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs font-semibold"
+                >
+                  <option value="ACTIVE">Active Portal Access</option>
+                  <option value="HOLD">Credit Hold</option>
+                  <option value="SUSPENDED">Suspended</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <Label className="text-xs font-bold">Account Manager Notes / Agreements</Label>
+              <textarea
+                rows={3}
+                value={relForm.accountNotes}
+                onChange={(e) => setRelForm({ ...relForm, accountNotes: e.target.value })}
+                placeholder="Special handling, tax deduction agreement (WHT 3%/4%), or billing instructions..."
+                className="mt-1 w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-xs"
+              />
+            </div>
+            <DialogFooter className="flex gap-2 justify-end pt-2">
+              <Button type="button" variant="outline" onClick={() => setRelationshipCustomer(null)} className="rounded-xl text-xs font-bold">
+                Cancel
+              </Button>
+              <Button type="submit" disabled={savingRel} className="bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold gap-1.5">
+                {savingRel ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle className="w-4 h-4" />}
+                Save Relationship Terms
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

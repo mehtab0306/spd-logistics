@@ -51,8 +51,10 @@ import {
   setCookieCache,
 } from "@/lib/local-persistence";
 import { exportToExcel } from "@/lib/export-excel";
+import { PAKISTAN_CITIES } from "@/lib/constants";
+import { HybridCombobox } from "@/components/ui/hybrid-combobox";
 import { Trash2 } from "lucide-react";
-import { supabase, isSupabaseConfigured } from "@/lib/supabase";
+import { supabase, isSupabaseConfigured, isValidUUID } from "@/lib/supabase";
 import { LogisticsTableSkeleton } from "@/components/shared/logistics-loader";
 
 export default function ChallanInTransitPage() {
@@ -73,68 +75,12 @@ export default function ChallanInTransitPage() {
   const [trackingModalChallan, setTrackingModalChallan] = useState<any>(null);
   const [checkpointForm, setCheckpointForm] = useState({
     location: "",
+    date: new Date().toISOString().slice(0, 10),
+    time: new Date().toTimeString().slice(0, 5),
     status: "Moving",
     notes: "",
   });
   const [loggingCheckpoint, setLoggingCheckpoint] = useState(false);
-
-  // Challan Trip P&L Modal State (PDF Page 42)
-  const [pnlModalChallan, setPnlModalChallan] = useState<any>(null);
-  const [pnlData, setPnlData] = useState<any>(null);
-  const [loadingPnl, setLoadingPnl] = useState(false);
-
-  const handleOpenPnL = async (c: any) => {
-    setPnlModalChallan(c);
-    setLoadingPnl(true);
-    setPnlData(null);
-    try {
-      const res = await fetch(`/api/admin/challan/pnl?challanId=${c.id || c.challanNumber}`);
-      const data = await res.json();
-      if (data.success && data.data) {
-        setPnlData(data.data);
-      } else {
-        const bilties = c.consignments || [];
-        const grossFreight = bilties.reduce((sum: number, b: any) => sum + (Number(b.freightAmount || b.totalAmount || 0)), 0);
-        const truckHire = Number(c.truckFreight || 0);
-        const advPaid = Number(c.advancePaidToDriver || 0);
-        const brokerPay = Number(c.brokerFreight || 0);
-        const totalExp = truckHire + brokerPay;
-        const netProfit = grossFreight - totalExp;
-        setPnlData({
-          challanId: c.id,
-          challanNumber: c.challanNumber,
-          vehicleNumber: c.truckNumber || "Pending",
-          driverName: c.driverName || "Pending",
-          driverPhone: c.driverPhone,
-          brokerName: c.brokerName,
-          origin: c.origin || "Karachi",
-          destination: c.destination || "Lahore",
-          dispatchDate: c.dispatchDate || c.createdAt,
-          status: c.status || "IN_TRANSIT",
-          associatedBiltiesCount: bilties.length,
-          associatedBilties: bilties,
-          grossBiltyFreight: grossFreight,
-          netCompanyFreightRevenue: grossFreight,
-          salesTaxAmount: 0,
-          truckHireCost: truckHire,
-          driverAdvancePaid: advPaid,
-          brokerPayment: brokerPay,
-          dieselExpense: 0,
-          labourExpense: 0,
-          lifterExpense: 0,
-          localDeliveryExpense: 0,
-          otherOperationalExpenses: 0,
-          totalOperationalExpenses: totalExp,
-          netTripProfit: netProfit,
-          cashBookBreakdown: { "Operating Cash Book": advPaid },
-        });
-      }
-    } catch (e) {
-      console.warn("Failed to fetch PnL:", e);
-    } finally {
-      setLoadingPnl(false);
-    }
-  };
 
   // Helper to calculate Arrival Status and Late Alerts
   const getArrivalStatus = (c: any) => {
@@ -174,22 +120,43 @@ export default function ChallanInTransitPage() {
     }
   };
 
-  // Log new location checkpoint
+  // Log new location checkpoint with highway distance & vehicle location sync
   const handleLogCheckpoint = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!trackingModalChallan || !checkpointForm.location.trim()) {
-      toast.error("Please enter a checkpoint location");
+      toast.error("Please select or enter a checkpoint city/location");
       return;
     }
 
     try {
       setLoggingCheckpoint(true);
+      const cpDate = checkpointForm.date || new Date().toISOString().slice(0, 10);
+      const cpTime = checkpointForm.time || new Date().toTimeString().slice(0, 5);
+      const cpNotes = [checkpointForm.status, checkpointForm.notes.trim()].filter(Boolean).join(" — ");
+
+      const apiRes = await fetch("/api/admin/challan", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: trackingModalChallan.id || trackingModalChallan.challanNumber,
+          checkpointCity: checkpointForm.location.trim(),
+          checkpointDate: cpDate,
+          checkpointTime: cpTime,
+          checkpointNotes: cpNotes,
+        }),
+      });
+      const apiJson = await apiRes.json().catch(() => null);
+      const updatedServer = apiJson?.data;
+
       const newCheckpoint = {
         id: `cp-${Date.now()}`,
         location: checkpointForm.location.trim(),
+        city: checkpointForm.location.trim(),
+        date: cpDate,
+        time: cpTime,
         status: checkpointForm.status,
         notes: checkpointForm.notes.trim() || undefined,
-        timestamp: new Date().toISOString(),
+        timestamp: new Date(`${cpDate}T${cpTime}:00`).toISOString(),
       };
 
       const existingEvents = Array.isArray(trackingModalChallan.trackingEvents)
@@ -199,36 +166,28 @@ export default function ChallanInTransitPage() {
 
       const updatedChallan = {
         ...trackingModalChallan,
+        ...(updatedServer || {}),
         currentLocation: newCheckpoint.location,
         trackingEvents: updatedEvents,
         updatedAt: new Date().toISOString(),
       };
 
-      // 1. Update in local state & localStorage
       setChallans((prev) =>
         prev.map((c) => (c.id === trackingModalChallan.id ? updatedChallan : c))
       );
       setTrackingModalChallan(updatedChallan);
       saveStoredChallan(updatedChallan);
 
-      // 2. Sync to Supabase
-      if (isSupabaseConfigured) {
-        try {
-          await supabase
-            .from("challans")
-            .update({
-              tracking_events: updatedEvents,
-              current_location: newCheckpoint.location,
-            })
-            .eq("id", trackingModalChallan.id);
-        } catch (sbErr) {
-          console.warn("Supabase checkpoint sync notice:", sbErr);
-        }
-      }
-
-      // 3. Reset form
-      setCheckpointForm({ location: "", status: "Moving", notes: "" });
-      toast.success(`Checkpoint logged: ${newCheckpoint.location} (${newCheckpoint.status})`);
+      setCheckpointForm({
+        location: "",
+        date: new Date().toISOString().slice(0, 10),
+        time: new Date().toTimeString().slice(0, 5),
+        status: "Moving",
+        notes: "",
+      });
+      toast.success(
+        `Checkpoint logged: ${newCheckpoint.location} (${updatedServer?.totalDistanceKm ? `${updatedServer.totalDistanceKm} km total` : cpTime})`
+      );
     } catch (err: any) {
       toast.error(err.message || "Failed to log checkpoint");
     } finally {
@@ -643,8 +602,16 @@ export default function ChallanInTransitPage() {
             const waMsg = `Assalam-o-Alaikum ${c.driverName || "Driver"}, regarding Challan ${c.challanNumber} (${c.truckNumber}) on route ${c.origin} to ${c.destination}. Please provide current checkpoint update.`;
             const waUrl = activePhone ? buildWhatsAppUrl(activePhone, waMsg) : "";
             const arrivalStatus = getArrivalStatus(c);
-            const isUrgent = c.priority === "Urgent" || c.dispatchMode === "Urgent";
-            const isMarket = Boolean(c.isMarketVehicle || c.vehicleSource === "market");
+            const isUrgent = c.priority === "Urgent" || c.priority === "URGENT" || c.dispatchMode === "Urgent";
+            const isMarket = Boolean(
+              c.hiringMode === "MARKET_BROKER" ||
+              c.brokerName ||
+              c.isMarketVehicle ||
+              c.vehicleSource === "market"
+            );
+            const truckCost = Number(c.brokerFreight || c.truckFreight || 0);
+            const advPaid = Number(c.brokerAdvance || c.advancePaidToDriver || 0);
+            const balPayable = Math.max(0, truckCost - advPaid);
 
             return (
                   <div
@@ -677,7 +644,7 @@ export default function ChallanInTransitPage() {
                           )}
                           {isMarket ? (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
-                              Market Truck
+                              Market Truck{c.brokerName ? ` (${c.brokerName})` : ""}
                             </span>
                           ) : (
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
@@ -697,12 +664,17 @@ export default function ChallanInTransitPage() {
                             </span>
                           )}
                         </div>
-                        <p className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1.5">
+                        <p className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
                           <Clock className="w-3.5 h-3.5 text-slate-400" />
                           <span>Dispatched {formatDate(c.dispatchDate || c.createdAt)}</span>
+                          {c.expectedArrivalDate && (
+                            <span className="text-sky-700 dark:text-sky-300 font-semibold">
+                              &bull; Est. Arrival: {formatDate(c.expectedArrivalDate)}{c.expectedArrivalTime ? ` at ${c.expectedArrivalTime}` : ""}
+                            </span>
+                          )}
                           {c.currentLocation && (
                             <span className="text-slate-700 dark:text-slate-300 font-bold flex items-center gap-1 pl-1">
-                              &bull; <MapPin className="w-3 h-3 text-red-600 inline" /> Last at {c.currentLocation}
+                              &bull; <MapPin className="w-3 h-3 text-red-600 inline" /> {c.currentLocation}
                             </span>
                           )}
                         </p>
@@ -726,17 +698,26 @@ export default function ChallanInTransitPage() {
                         </span>
                         <div className="font-black text-slate-800 dark:text-slate-100 flex items-center gap-1 flex-wrap">
                           <span>{c.origin}</span>
-                          {Array.isArray(c.deliveryStops) && c.deliveryStops.filter(Boolean).length > 0 ? (
-                            c.deliveryStops.filter(Boolean).map((stop: string, sIdx: number) => (
-                              <React.Fragment key={sIdx}>
-                                <ArrowRight className="w-3 h-3 text-amber-600 shrink-0" />
-                                <span className="text-amber-800 dark:text-amber-300 font-bold">{stop}</span>
-                              </React.Fragment>
-                            ))
-                          ) : null}
+                          {Array.isArray(c.bookingStops) && c.bookingStops.filter(Boolean).map((stop: string, sIdx: number) => (
+                            <React.Fragment key={`b-${sIdx}`}>
+                              <ArrowRight className="w-3 h-3 text-sky-600 shrink-0" />
+                              <span className="text-sky-700 dark:text-sky-300 font-bold">{stop}</span>
+                            </React.Fragment>
+                          ))}
+                          {Array.isArray(c.deliveryStops) && c.deliveryStops.filter(Boolean).map((stop: string, sIdx: number) => (
+                            <React.Fragment key={`d-${sIdx}`}>
+                              <ArrowRight className="w-3 h-3 text-amber-600 shrink-0" />
+                              <span className="text-amber-800 dark:text-amber-300 font-bold">{stop}</span>
+                            </React.Fragment>
+                          ))}
                           <ArrowRight className="w-3 h-3 text-emerald-600 shrink-0" />
                           <span className="text-spd-blue">{c.destination}</span>
                         </div>
+                        {Number(c.totalDistanceKm || 0) > 0 && (
+                          <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-300 block mt-0.5">
+                            Logged Highway Distance: {c.totalDistanceKm} km
+                          </span>
+                        )}
                       </div>
                       <div>
                         <span className="text-[10px] uppercase font-bold text-slate-400 block">
@@ -769,27 +750,19 @@ export default function ChallanInTransitPage() {
                           Payload Manifest
                         </span>
                         <span className="font-bold text-slate-800 dark:text-slate-100">
-                          {bilties.length} Bilties &bull; {c.totalWeight || 0} kg
+                          {bilties.length} Bilties &bull; {c.totalWeight || 0} kg{Number(c.totalCbm || 0) > 0 ? ` • ${c.totalCbm} CBM` : ""}
                         </span>
                       </div>
                     </div>
 
-                    {/* Financial Summary */}
+                    {/* Vehicle / Driver Payment Summary (Customer Freight & Profit kept strictly in Reports) */}
                     <div className="flex items-center justify-between text-xs px-1 flex-wrap gap-2">
-                      <div>
-                        <span className="text-[10px] text-slate-400 block uppercase font-bold">
-                          Customer Freight
-                        </span>
-                        <span className="font-black text-emerald-600 font-mono">
-                          {formatCurrency(c.totalBiltyFreight || 0)}
-                        </span>
-                      </div>
                       <div>
                         <span className="text-[10px] text-slate-400 block uppercase font-bold">
                           Truck Cost
                         </span>
                         <span className="font-bold text-slate-700 dark:text-slate-300 font-mono">
-                          {formatCurrency(c.truckFreight || 0)}
+                          {formatCurrency(truckCost)}
                         </span>
                       </div>
                       <div>
@@ -797,32 +770,21 @@ export default function ChallanInTransitPage() {
                           Advance Paid
                         </span>
                         <span className="font-bold text-slate-700 dark:text-slate-300 font-mono">
-                          {formatCurrency(c.advancePaidToDriver || 0)}
+                          {formatCurrency(advPaid)}
                         </span>
                       </div>
                       <div>
                         <span className="text-[10px] text-slate-400 block uppercase font-bold">
-                          Net Profit
+                          Balance Payable
                         </span>
-                        <span className="font-black text-slate-900 dark:text-white font-mono">
-                          {formatCurrency(c.netProfit || 0)}
+                        <span className="font-black text-rose-600 font-mono">
+                          {formatCurrency(balPayable)}
                         </span>
                       </div>
                     </div>
 
-                    {/* Action Buttons: P&L / Checkpoint / WhatsApp / Call Driver + Mark Arrived */}
+                    {/* Action Buttons: Checkpoint / WhatsApp / Call Driver + Mark Arrived */}
                     <div className="flex items-center gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 flex-wrap">
-                      <Button
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        onClick={() => handleOpenPnL(c)}
-                        className="h-9 px-3 rounded-xl text-xs font-bold gap-1.5 border-emerald-300 text-emerald-800 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-300 shrink-0 shadow-2xs"
-                      >
-                        <DollarSign className="w-3.5 h-3.5 text-emerald-600" />
-                        <span>Trip P&L</span>
-                      </Button>
-
                       <Button
                         type="button"
                         variant="outline"
@@ -907,11 +869,11 @@ export default function ChallanInTransitPage() {
           if (!open) setTrackingModalChallan(null);
         }}
       >
-        <DialogContent className="max-w-xl max-h-[85vh] overflow-y-auto rounded-2xl">
+        <DialogContent className="max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl">
           <DialogHeader>
             <DialogTitle className="text-base font-bold flex items-center gap-2">
               <MapPin className="w-5 h-5 text-red-600" />
-              <span>Location Tracking &amp; Journey History</span>
+              <span>Location Tracking &amp; Highway Checkpoints</span>
             </DialogTitle>
             <DialogDescription className="text-xs">
               Challan #{trackingModalChallan?.challanNumber} &bull; Truck {trackingModalChallan?.truckNumber} &bull; {trackingModalChallan?.origin} to {trackingModalChallan?.destination}
@@ -919,24 +881,42 @@ export default function ChallanInTransitPage() {
           </DialogHeader>
 
           <div className="space-y-4 pt-2">
+            {/* Highway Distance Summary */}
+            <div className="grid grid-cols-2 gap-3 text-xs">
+              <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900">
+                <span className="text-[10px] font-bold uppercase text-emerald-700 dark:text-emerald-400 block">
+                  Total Covered Distance
+                </span>
+                <span className="font-mono font-black text-sm text-emerald-800 dark:text-emerald-200">
+                  {Number(trackingModalChallan?.totalDistanceKm || 0)} km
+                </span>
+              </div>
+              <div className="p-2.5 rounded-xl bg-sky-50 dark:bg-sky-950/30 border border-sky-200 dark:border-sky-900">
+                <span className="text-[10px] font-bold uppercase text-sky-700 dark:text-sky-400 block">
+                  Distance Logged Today
+                </span>
+                <span className="font-mono font-black text-sm text-sky-800 dark:text-sky-200">
+                  {Number(trackingModalChallan?.todayDistanceKm || 0)} km
+                </span>
+              </div>
+            </div>
+
             {/* Log New Checkpoint Form */}
             <form onSubmit={handleLogCheckpoint} className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 space-y-3">
               <h4 className="text-xs font-bold text-slate-800 dark:text-slate-200 uppercase tracking-wider flex items-center gap-1.5">
                 <Activity className="w-4 h-4 text-emerald-600" />
-                <span>Log Current Highway Checkpoint (Twice Daily)</span>
+                <span>Log Highway Checkpoint (Updates Vehicle Location)</span>
               </h4>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <Label className="text-[11px] font-bold uppercase text-slate-600 dark:text-slate-300">
-                    Location Name *
+                    Checkpoint City / Point *
                   </Label>
-                  <Input
-                    required
+                  <HybridCombobox
                     value={checkpointForm.location}
-                    placeholder="e.g. Hyderabad Bypass, Rahim Yar Khan"
-                    onChange={(e) => setCheckpointForm({ ...checkpointForm, location: e.target.value })}
-                    className="h-9 text-xs font-medium rounded-xl bg-white dark:bg-slate-900"
+                    onChange={(val) => setCheckpointForm({ ...checkpointForm, location: val })}
+                    options={PAKISTAN_CITIES.map((c) => ({ value: c, label: c }))}
                   />
                 </div>
 
@@ -957,13 +937,39 @@ export default function ChallanInTransitPage() {
                   </select>
                 </div>
 
+                <div className="space-y-1">
+                  <Label className="text-[11px] font-bold uppercase text-slate-600 dark:text-slate-300">
+                    Date *
+                  </Label>
+                  <Input
+                    type="date"
+                    required
+                    value={checkpointForm.date}
+                    onChange={(e) => setCheckpointForm({ ...checkpointForm, date: e.target.value })}
+                    className="h-9 text-xs font-mono rounded-xl bg-white dark:bg-slate-900"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <Label className="text-[11px] font-bold uppercase text-slate-600 dark:text-slate-300">
+                    Time *
+                  </Label>
+                  <Input
+                    type="time"
+                    required
+                    value={checkpointForm.time}
+                    onChange={(e) => setCheckpointForm({ ...checkpointForm, time: e.target.value })}
+                    className="h-9 text-xs font-mono rounded-xl bg-white dark:bg-slate-900"
+                  />
+                </div>
+
                 <div className="sm:col-span-2 space-y-1">
                   <Label className="text-[11px] font-bold uppercase text-slate-600 dark:text-slate-300">
                     Delay Reason / Driver Notes (Optional)
                   </Label>
                   <Input
                     value={checkpointForm.notes}
-                    placeholder="e.g. Heavy fog near Sukkur, tyre puncture delayed 45 mins"
+                    placeholder=""
                     onChange={(e) => setCheckpointForm({ ...checkpointForm, notes: e.target.value })}
                     className="h-9 text-xs font-medium rounded-xl bg-white dark:bg-slate-900"
                   />
@@ -993,230 +999,65 @@ export default function ChallanInTransitPage() {
                 <span>Recorded Journey History</span>
               </h4>
 
-              {Array.isArray(trackingModalChallan?.trackingEvents) && trackingModalChallan.trackingEvents.length > 0 ? (
-                <div className="space-y-2">
-                  {trackingModalChallan.trackingEvents.map((event: any, idx: number) => (
-                    <div
-                      key={event.id || idx}
-                      className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs flex items-start justify-between gap-3 shadow-2xs"
-                    >
-                      <div className="space-y-0.5">
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1">
-                            <MapPin className="w-3.5 h-3.5 text-red-600 inline" />
-                            {event.location}
-                          </span>
-                          <span
-                            className={cn(
-                              "px-2 py-0.2 rounded-full text-[9.5px] font-bold",
-                              event.status === "Moving"
-                                ? "bg-emerald-100 text-emerald-800 border border-emerald-300"
-                                : event.status?.includes("Maintenance") || event.status?.includes("Jam")
-                                ? "bg-amber-100 text-amber-800 border border-amber-300"
-                                : "bg-slate-100 text-slate-700 border border-slate-300"
+              {(() => {
+                const events =
+                  Array.isArray(trackingModalChallan?.checkpoints) && trackingModalChallan.checkpoints.length > 0
+                    ? trackingModalChallan.checkpoints
+                    : Array.isArray(trackingModalChallan?.trackingEvents)
+                      ? trackingModalChallan.trackingEvents
+                      : [];
+                if (events.length === 0) {
+                  return (
+                    <div className="p-6 text-center text-xs text-slate-400 rounded-xl border border-dashed border-slate-200 dark:border-slate-800">
+                      No checkpoints recorded yet. Use the form above to log location checkpoints.
+                    </div>
+                  );
+                }
+                return (
+                  <div className="space-y-2">
+                    {events.map((event: any, idx: number) => (
+                      <div
+                        key={event.id || idx}
+                        className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs flex items-start justify-between gap-3 shadow-2xs"
+                      >
+                        <div className="space-y-0.5">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="font-bold text-slate-900 dark:text-white flex items-center gap-1">
+                              <MapPin className="w-3.5 h-3.5 text-red-600 inline" />
+                              {event.city || event.location}
+                            </span>
+                            {event.status && (
+                              <span
+                                className={cn(
+                                  "px-2 py-0.2 rounded-full text-[9.5px] font-bold",
+                                  event.status === "Moving"
+                                    ? "bg-emerald-100 text-emerald-800 border border-emerald-300"
+                                    : event.status?.includes("Maintenance") || event.status?.includes("Jam")
+                                    ? "bg-amber-100 text-amber-800 border border-amber-300"
+                                    : "bg-slate-100 text-slate-700 border border-slate-300"
+                                )}
+                              >
+                                {event.status}
+                              </span>
                             )}
-                          >
-                            {event.status}
-                          </span>
+                          </div>
+                          {event.notes && (
+                            <p className="text-[11px] text-slate-600 dark:text-slate-400 font-medium">
+                              {event.notes}
+                            </p>
+                          )}
                         </div>
-                        {event.notes && (
-                          <p className="text-[11px] text-slate-600 dark:text-slate-400 font-medium">
-                            {event.notes}
-                          </p>
-                        )}
+                        <span className="text-[10.5px] text-slate-400 font-mono whitespace-nowrap">
+                          {event.date || (event.timestamp ? formatDate(event.timestamp) : "Recent")}
+                          {event.time ? ` • ${event.time}` : ""}
+                        </span>
                       </div>
-                      <span className="text-[10.5px] text-slate-400 font-mono whitespace-nowrap">
-                        {event.timestamp ? formatDate(event.timestamp) : "Recent"}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="p-6 text-center text-xs text-slate-400 rounded-xl border border-dashed border-slate-200 dark:border-slate-800">
-                  No checkpoints recorded yet. Use the form above to log location checkpoints.
-                </div>
-              )}
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* Challan Trip Profit & Loss Modal (PDF Page 42) */}
-      <Dialog
-        open={Boolean(pnlModalChallan)}
-        onOpenChange={(open) => {
-          if (!open) setPnlModalChallan(null);
-        }}
-      >
-        <DialogContent className="max-w-2xl max-h-[88vh] overflow-y-auto rounded-2xl p-6">
-          <DialogHeader className="pb-3 border-b border-border">
-            <DialogTitle className="text-lg font-black flex items-center gap-2 text-foreground">
-              <DollarSign className="w-5 h-5 text-emerald-600" />
-              <span>Challan Profit &amp; Loss — #{pnlModalChallan?.challanNumber}</span>
-            </DialogTitle>
-            <DialogDescription className="text-xs">
-              Truck {pnlModalChallan?.truckNumber} &bull; Driver: {pnlModalChallan?.driverName} {pnlModalChallan?.driverPhone ? `(${pnlModalChallan.driverPhone})` : ""} &bull; Route: {pnlModalChallan?.origin} &rarr; {pnlModalChallan?.destination}
-            </DialogDescription>
-          </DialogHeader>
-
-          {loadingPnl ? (
-            <div className="py-8 text-center space-y-2">
-              <Loader2 className="w-6 h-6 animate-spin text-emerald-600 mx-auto" />
-              <p className="text-xs text-muted-foreground font-medium">Calculating Trip P&amp;L, associated bilties freight, and operational cash book expenses...</p>
-            </div>
-          ) : pnlData ? (
-            <div className="space-y-4 pt-2">
-              {/* Top 3 KPI Cards */}
-              <div className="grid grid-cols-3 gap-3 text-center">
-                <div className="p-3 bg-muted/40 rounded-xl">
-                  <span className="text-[10px] text-muted-foreground uppercase font-bold block">Net Freight Revenue</span>
-                  <span className="text-base font-black text-foreground font-mono">
-                    Rs {(pnlData.netCompanyFreightRevenue || 0).toLocaleString()}
-                  </span>
-                  <span className="text-[9px] text-muted-foreground block mt-0.5">Excludes Sales Tax</span>
-                </div>
-
-                <div className="p-3 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-xl">
-                  <span className="text-[10px] text-rose-700 dark:text-rose-400 uppercase font-bold block">Trip Expenses</span>
-                  <span className="text-base font-black text-rose-600 font-mono">
-                    -Rs {(pnlData.totalOperationalExpenses || 0).toLocaleString()}
-                  </span>
-                  <span className="text-[9px] text-rose-600 block mt-0.5">Truck hire + diesel + ops</span>
-                </div>
-
-                <div className={`p-3 rounded-xl border ${
-                  pnlData.netTripProfit >= 0
-                    ? "bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900"
-                    : "bg-red-50 dark:bg-red-950/30 border-red-200 dark:border-red-900"
-                }`}>
-                  <span className={`text-[10px] uppercase font-bold block ${
-                    pnlData.netTripProfit >= 0 ? "text-emerald-700 dark:text-emerald-400" : "text-red-700 dark:text-red-400"
-                  }`}>
-                    Net Trip {pnlData.netTripProfit >= 0 ? "Profit" : "Loss"}
-                  </span>
-                  <span className={`text-base font-black font-mono ${
-                    pnlData.netTripProfit >= 0 ? "text-emerald-600" : "text-red-600"
-                  }`}>
-                    Rs {(pnlData.netTripProfit || 0).toLocaleString()}
-                  </span>
-                  <span className={`text-[9px] font-bold block mt-0.5 ${
-                    pnlData.netTripProfit >= 0 ? "text-emerald-600" : "text-red-600"
-                  }`}>
-                    {pnlData.netTripProfit >= 0 ? "✓ Profitable Trip" : "⚠️ Loss on Route"}
-                  </span>
-                </div>
-              </div>
-
-              {/* Detailed 2-Column Ledger */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-                {/* Revenue Breakdown */}
-                <div className="p-3.5 rounded-xl border bg-card space-y-2">
-                  <h4 className="font-black text-foreground uppercase tracking-wider text-[11px] pb-1 border-b">
-                    Gross Freight Earnings ({pnlData.associatedBiltiesCount || 0} Bilties)
-                  </h4>
-                  <div className="space-y-1.5 text-muted-foreground">
-                    <div className="flex justify-between">
-                      <span>Total Bilty Freight:</span>
-                      <span className="font-mono font-bold text-foreground">Rs {(pnlData.grossBiltyFreight || 0).toLocaleString()}</span>
-                    </div>
-                    <div className="flex justify-between text-amber-600">
-                      <span>Sales Tax Excluded:</span>
-                      <span className="font-mono font-bold">-Rs {(pnlData.salesTaxAmount || 0).toLocaleString()}</span>
-                    </div>
-                    <p className="text-[10px] text-muted-foreground italic">
-                      * Sales Tax is not company revenue; it is collected for government submission.
-                    </p>
-                    <div className="flex justify-between border-t pt-1 font-bold text-foreground">
-                      <span>Net Company Transport Revenue:</span>
-                      <span className="font-mono text-emerald-600 font-black">Rs {(pnlData.netCompanyFreightRevenue || 0).toLocaleString()}</span>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Operational Expenses Breakdown */}
-                <div className="p-3.5 rounded-xl border bg-card space-y-2">
-                  <h4 className="font-black text-foreground uppercase tracking-wider text-[11px] pb-1 border-b">
-                    Trip Operational Expenses
-                  </h4>
-                  <div className="space-y-1.5 text-muted-foreground">
-                    <div className="flex justify-between">
-                      <span>Truck Hire / Freight Cost:</span>
-                      <span className="font-mono font-bold text-foreground">Rs {(pnlData.truckHireCost || 0).toLocaleString()}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>Driver Advance Paid:</span>
-                      <span className="font-mono font-bold text-foreground">Rs {(pnlData.driverAdvancePaid || 0).toLocaleString()}</span>
-                    </div>
-                    {pnlData.brokerPayment > 0 && (
-                      <div className="flex justify-between">
-                        <span>Broker Commission / Pay:</span>
-                        <span className="font-mono font-bold text-foreground">Rs {pnlData.brokerPayment.toLocaleString()}</span>
-                      </div>
-                    )}
-                    {pnlData.dieselExpense > 0 && (
-                      <div className="flex justify-between">
-                        <span>Diesel &amp; Fuel Expense:</span>
-                        <span className="font-mono font-bold text-foreground">Rs {pnlData.dieselExpense.toLocaleString()}</span>
-                      </div>
-                    )}
-                    {(pnlData.labourExpense > 0 || pnlData.lifterExpense > 0) && (
-                      <div className="flex justify-between">
-                        <span>Labour &amp; Lifter Charges:</span>
-                        <span className="font-mono font-bold text-foreground">Rs {(pnlData.labourExpense + pnlData.lifterExpense).toLocaleString()}</span>
-                      </div>
-                    )}
-                    {pnlData.localDeliveryExpense > 0 && (
-                      <div className="flex justify-between">
-                        <span>Local Delivery &amp; Gate Pass:</span>
-                        <span className="font-mono font-bold text-foreground">Rs {pnlData.localDeliveryExpense.toLocaleString()}</span>
-                      </div>
-                    )}
-                    <div className="flex justify-between border-t pt-1 font-bold text-foreground">
-                      <span>Total Trip Expenses:</span>
-                      <span className="font-mono text-rose-600 font-black">Rs {(pnlData.totalOperationalExpenses || 0).toLocaleString()}</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Cash Book Sources */}
-              {pnlData.cashBookBreakdown && Object.keys(pnlData.cashBookBreakdown).length > 0 && (
-                <div className="p-3 bg-muted/30 rounded-xl text-xs space-y-1">
-                  <span className="font-bold text-foreground uppercase tracking-wider text-[10px] block">
-                    Cash Book Settlement Accounts
-                  </span>
-                  <div className="flex items-center gap-3 flex-wrap">
-                    {Object.entries(pnlData.cashBookBreakdown).map(([book, amt]) => (
-                      <span key={book} className="px-2 py-0.5 rounded-lg bg-card border text-[11px] font-mono">
-                        <span className="font-bold text-foreground">{book}:</span> Rs {Number(amt).toLocaleString()}
-                      </span>
                     ))}
                   </div>
-                </div>
-              )}
+                );
+              })()}
             </div>
-          ) : null}
-
-          <DialogFooter className="pt-2 border-t border-border flex items-center justify-between">
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => setPnlModalChallan(null)}
-              className="rounded-xl text-xs font-semibold"
-            >
-              Close
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              onClick={() => window.print()}
-              className="bg-spd-blue hover:bg-blue-800 text-white rounded-xl text-xs font-bold gap-1.5 shadow-sm"
-            >
-              <Printer className="w-3.5 h-3.5" />
-              <span>Print Trip P&amp;L</span>
-            </Button>
-          </DialogFooter>
+          </div>
         </DialogContent>
       </Dialog>
     </div>

@@ -74,6 +74,64 @@ export default function DriversPage() {
   const [actionFeedback, setActionFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [newPassword, setNewPassword] = useState("");
   const [viewDriver, setViewDriver] = useState<any>(null);
+  const [driverLedger, setDriverLedger] = useState<any[]>([]);
+  const [ledgerSummary, setLedgerSummary] = useState({ totalCredit: 0, totalDebit: 0, netBalance: 0 });
+  const [loadingLedger, setLoadingLedger] = useState(false);
+  const [ledgerForm, setLedgerForm] = useState({
+    entryType: "SALARY_CREDIT",
+    description: "",
+    amount: "",
+    date: new Date().toISOString().slice(0, 10),
+  });
+
+  const loadDriverLedger = async (driverId: string) => {
+    setLoadingLedger(true);
+    try {
+      const res = await fetch(`/api/admin/driver-ledger?driverId=${encodeURIComponent(driverId)}`);
+      const json = await res.json();
+      if (json.success) {
+        setDriverLedger(Array.isArray(json.data) ? json.data : []);
+        if (json.summary) setLedgerSummary(json.summary);
+      }
+    } catch {}
+    setLoadingLedger(false);
+  };
+
+  const handleOpenDriverProfile = (d: any) => {
+    setViewDriver(d);
+    setDriverLedger([]);
+    setLedgerSummary({ totalCredit: 0, totalDebit: 0, netBalance: 0 });
+    loadDriverLedger(d.id);
+  };
+
+  const handleAddLedgerEntry = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!viewDriver || !ledgerForm.description.trim() || !ledgerForm.amount) return;
+    const amt = parseFloat(ledgerForm.amount) || 0;
+    if (amt <= 0) return;
+    const isCredit = ledgerForm.entryType === "SALARY_CREDIT" || ledgerForm.entryType === "TRIP_ALLOWANCE";
+    try {
+      const res = await fetch("/api/admin/driver-ledger", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          driverId: viewDriver.id,
+          driverName: viewDriver.name,
+          date: ledgerForm.date,
+          entryType: ledgerForm.entryType,
+          description: ledgerForm.description.trim(),
+          credit: isCredit ? amt : 0,
+          debit: isCredit ? 0 : amt,
+        }),
+      });
+      const json = await res.json();
+      if (json.success) {
+        setLedgerForm({ ...ledgerForm, description: "", amount: "" });
+        loadDriverLedger(viewDriver.id);
+      }
+    } catch {}
+  };
+
   const [submitting, setSubmitting] = useState(false);
   const isSubmittingRef = React.useRef(false);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
@@ -151,71 +209,6 @@ export default function DriversPage() {
       if (search) params.append("search", search);
       if (statusFilter) params.append("status", statusFilter);
 
-      // 1. Direct Live Supabase Cloud Database Query
-      if (isSupabaseConfigured) {
-        try {
-          const { data, error } = await supabase
-            .from("drivers")
-            .select("*")
-            .order("created_at", { ascending: false });
-
-          if (!error && Array.isArray(data)) {
-            const mapped = data.map((d: any) => ({
-              id: d.id,
-              name: d.name,
-              designation: d.designation || "Fleet Driver",
-              salary: d.salary || null,
-              salaryBasis: d.salary_basis || d.salaryBasis || "Monthly Salary",
-              phone: d.phone,
-              contact: d.phone,
-              email: d.email || `driver.${d.phone || d.id}@spdlogistics.com`,
-              cnic: d.cnic,
-              licenseNumber: d.license_number,
-              licenseExpiry: d.license_expiry,
-              address: d.address,
-              emergencyContact: d.emergency_contact,
-              vehicleNumber: d.vehicle_number,
-              status: d.status || "AVAILABLE",
-              photo: d.avatar_url || d.photo || null,
-              user: { avatar: d.avatar_url || d.photo || null },
-              notes: d.notes,
-              createdAt: d.created_at,
-              ...d,
-            }));
-
-            // Sync to local storage mirror
-            if (typeof window !== "undefined") {
-              try {
-                localStorage.setItem("spd_drivers", JSON.stringify(mapped));
-                localStorage.setItem("spd_local_drivers", JSON.stringify(mapped));
-              } catch {}
-            }
-
-            let filtered = mapped;
-            if (search.trim()) {
-              const q = search.trim().toLowerCase();
-              filtered = filtered.filter(
-                (d) =>
-                  d.name?.toLowerCase().includes(q) ||
-                  d.phone?.toLowerCase().includes(q) ||
-                  d.cnic?.toLowerCase().includes(q) ||
-                  d.licenseNumber?.toLowerCase().includes(q) ||
-                  d.vehicleNumber?.toLowerCase().includes(q)
-              );
-            }
-            if (statusFilter) {
-              filtered = filtered.filter((d) => d.status?.toUpperCase() === statusFilter.toUpperCase());
-            }
-
-            setDrivers(filtered);
-            setLoading(false);
-            return;
-          }
-        } catch (sbErr) {
-          console.warn("Supabase fetch drivers error:", sbErr);
-        }
-      }
-
       let apiList: any[] = [];
       try {
         const res = await fetch(`/api/admin/drivers?${params.toString()}`);
@@ -225,6 +218,36 @@ export default function DriversPage() {
         }
       } catch (err) {
         console.warn("API driver fetch error:", err);
+      }
+
+      if (apiList.length === 0 && isSupabaseConfigured) {
+        try {
+          const { data, error } = await supabase
+            .from("drivers")
+            .select("*")
+            .order("created_at", { ascending: false });
+          if (!error && Array.isArray(data)) {
+            apiList = data.map((d: any) => ({
+              ...d,
+              id: d.id,
+              name: d.name,
+              phone: d.phone,
+              contact: d.phone,
+              cnic: d.cnic,
+              licenseNumber: d.license_number,
+              vehicleNumber: d.vehicle_number,
+              status: d.status || "AVAILABLE",
+              photo: d.avatar_url || d.photo || null,
+              createdAt: d.created_at,
+            }));
+          }
+        } catch {}
+      }
+
+      if (apiList.length > 0 && typeof window !== "undefined") {
+        try {
+          localStorage.setItem("spd_drivers", JSON.stringify(apiList));
+        } catch {}
       }
 
       // Merge local drivers + fallback
@@ -603,33 +626,31 @@ export default function DriversPage() {
     if (!deleteDriver) return;
     setDeleting(true);
     try {
-      // Remove locally immediately
+      const res = await fetch(`/api/admin/drivers?id=${encodeURIComponent(deleteDriver.id)}`, {
+        method: "DELETE",
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        setActionFeedback({
+          type: "error",
+          text: json?.error || "Unable to delete driver (may have linked trip or ledger history).",
+        });
+        setDeleteDriver(null);
+        setTimeout(() => setActionFeedback(null), 5000);
+        return;
+      }
+
       removeLocalDriver(deleteDriver.id);
       setDrivers((prev) => prev.filter((d) => d.id !== deleteDriver.id));
-
       if (viewDriver?.id === deleteDriver.id) {
         setViewDriver(null);
       }
 
-      // Supabase cloud delete
-      if (isSupabaseConfigured) {
-        try {
-          await supabase.from("drivers").delete().eq("id", deleteDriver.id);
-        } catch (sbErr) {
-          console.warn("Supabase driver delete warning:", sbErr);
-        }
-      }
-
-      // Background API delete
-      fetch(`/api/admin/drivers?id=${deleteDriver.id}`, {
-        method: "DELETE",
-      }).catch(() => {});
-
-      setActionFeedback({ type: "success", text: `Driver ${deleteDriver.name} deleted successfully.` });
+      setActionFeedback({ type: "success", text: `Driver ${deleteDriver.name} archived/deleted successfully.` });
       setDeleteDriver(null);
       setTimeout(() => setActionFeedback(null), 4000);
     } catch (err: any) {
-      setActionFeedback({ type: "error", text: "Unable to delete driver." });
+      setActionFeedback({ type: "error", text: err?.message || "Unable to delete driver." });
     } finally {
       setDeleting(false);
     }
@@ -841,8 +862,13 @@ export default function DriversPage() {
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <p className="font-bold text-xs text-slate-900 dark:text-white">{d.name}</p>
                           <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded-md bg-blue-50 text-spd-blue dark:bg-blue-950/70 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
-                            {d.designation || "Fleet Driver"}
+                            {d.driverRank || d.designation || "Fleet Driver"}
                           </span>
+                          {d.employmentType && (
+                            <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200">
+                              {d.employmentType}
+                            </span>
+                          )}
                         </div>
                         <p className="text-[10px] text-slate-400 font-mono">{d.cnic || "No CNIC recorded"}</p>
                         {d.salary && (
@@ -878,15 +904,22 @@ export default function DriversPage() {
                           </a>
                         )}
                       </div>
-                      <p className="text-[10px] text-slate-400">
-                        Login: {d.user?.email || "None"}
-                      </p>
+                      {d.experienceYears && (
+                        <p className="text-[10px] text-slate-500">
+                          Exp: {d.experienceYears} yrs {d.joiningDate ? `• Joined ${formatDate(d.joiningDate)}` : ""}
+                        </p>
+                      )}
                     </div>
                   </TableCell>
                   <TableCell>
                     <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
                       {d.licenseNumber || "N/A"}
                     </p>
+                    {Array.isArray(d.licenseTypes) && d.licenseTypes.length > 0 && (
+                      <p className="text-[10px] font-bold text-indigo-600">
+                        {d.licenseTypes.join(", ")}
+                      </p>
+                    )}
                     {d.licenseExpiry && (
                       <p className="text-[10px] text-slate-400">Exp: {formatDate(d.licenseExpiry)}</p>
                     )}
@@ -900,7 +933,12 @@ export default function DriversPage() {
                     </div>
                   </TableCell>
                   <TableCell className="text-xs font-bold text-slate-900 dark:text-white">
-                    {d._count?.consignments || 0} consignments
+                    <span className="block">{d.tripCount ?? d._count?.consignments ?? 0} Trips</span>
+                    {Number(d.ledgerBalance || 0) !== 0 && (
+                      <span className={`text-[10px] font-mono ${Number(d.ledgerBalance) >= 0 ? "text-emerald-600" : "text-rose-600"}`}>
+                        Bal: Rs {Math.abs(Number(d.ledgerBalance)).toLocaleString()}
+                      </span>
+                    )}
                   </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-1.5">
@@ -931,8 +969,8 @@ export default function DriversPage() {
                         size="icon"
                         variant="ghost"
                         className="h-8 w-8 rounded-lg text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/50"
-                        title="View Driver Profile & Trips"
-                        onClick={() => setViewDriver(d)}
+                        title="View Driver Profile, Documents & Ledger"
+                        onClick={() => handleOpenDriverProfile(d)}
                       >
                         <Eye className="w-4 h-4" />
                       </Button>
@@ -956,15 +994,6 @@ export default function DriversPage() {
                         }}
                       >
                         <KeyRound className="w-4 h-4" />
-                      </Button>
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        className="h-8 w-8 rounded-lg text-red-600 hover:bg-red-50 dark:hover:bg-red-950/50"
-                        title="Delete Driver"
-                        onClick={() => setDeleteDriver(d)}
-                      >
-                        <Trash2 className="w-4 h-4" />
                       </Button>
                     </div>
                   </TableCell>
@@ -1104,29 +1133,141 @@ export default function DriversPage() {
                 </p>
               </div>
               <div>
-                <p className="text-slate-400 font-bold uppercase">Emergency Contact</p>
+                <p className="text-slate-400 font-bold uppercase">Rank &amp; Employment</p>
+                <p className="text-xs font-bold text-slate-800 dark:text-slate-200 mt-1">
+                  {viewDriver?.driverRank || "Senior Driver"} ({viewDriver?.employmentType || "Permanent"})
+                </p>
+              </div>
+              <div>
+                <p className="text-slate-400 font-bold uppercase">Experience &amp; Joining</p>
                 <p className="text-xs font-semibold text-slate-700 dark:text-slate-200 mt-1">
-                  {viewDriver?.emergencyContact || "N/A"}
+                  {viewDriver?.experienceYears ? `${viewDriver.experienceYears} yrs` : "N/A"}
+                  {viewDriver?.joiningDate ? ` • ${formatDate(viewDriver.joiningDate)}` : ""}
                 </p>
               </div>
               <div>
-                <p className="text-slate-400 font-bold uppercase">Login Email</p>
-                <p className="text-xs font-semibold text-slate-700 dark:text-slate-200 mt-1 truncate">
-                  {viewDriver?.user?.email || "No Portal Account"}
+                <p className="text-slate-400 font-bold uppercase">License Categories</p>
+                <p className="text-xs font-semibold text-indigo-700 dark:text-indigo-300 mt-1">
+                  {Array.isArray(viewDriver?.licenseTypes) && viewDriver.licenseTypes.length > 0
+                    ? viewDriver.licenseTypes.join(", ")
+                    : viewDriver?.licenseNumber || "N/A"}
                 </p>
               </div>
               <div>
-                <p className="text-slate-400 font-bold uppercase">License Expiry</p>
-                <p className="text-xs font-semibold text-slate-700 dark:text-slate-200 mt-1">
-                  {viewDriver?.licenseExpiry ? formatDate(viewDriver.licenseExpiry) : "N/A"}
-                </p>
-              </div>
-              <div>
-                <p className="text-slate-400 font-bold uppercase">Total Consignments</p>
+                <p className="text-slate-400 font-bold uppercase">Total Trips / Chakar</p>
                 <p className="text-xs font-black text-emerald-600 mt-1">
-                  {viewDriver?._count?.consignments || viewDriver?.consignments?.length || 0}
+                  {viewDriver?.tripCount ?? viewDriver?._count?.consignments ?? viewDriver?.consignments?.length ?? 0}
                 </p>
               </div>
+              {Array.isArray(viewDriver?.drivenVehicleTypes) && viewDriver.drivenVehicleTypes.length > 0 && (
+                <div className="col-span-2 sm:col-span-3 pt-2 border-t border-slate-200 dark:border-slate-700">
+                  <p className="text-slate-400 font-bold uppercase">Vehicle Experience</p>
+                  <p className="text-xs font-semibold text-slate-700 dark:text-slate-200 mt-1">
+                    {viewDriver.drivenVehicleTypes.join(" • ")}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {/* CNIC & License Front/Back Scans */}
+            {(viewDriver?.cnicFrontPhoto || viewDriver?.cnicBackPhoto || viewDriver?.licenseFrontPhoto || viewDriver?.licenseBackPhoto) && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {[
+                  { label: "CNIC Front", src: viewDriver.cnicFrontPhoto },
+                  { label: "CNIC Back", src: viewDriver.cnicBackPhoto },
+                  { label: "License Front", src: viewDriver.licenseFrontPhoto },
+                  { label: "License Back", src: viewDriver.licenseBackPhoto },
+                ]
+                  .filter((doc) => doc.src)
+                  .map((doc) => (
+                    <div key={doc.label} className="rounded-xl border p-1.5 bg-slate-50 dark:bg-slate-800/40 text-center">
+                      <span className="text-[10px] font-bold uppercase text-slate-500 block mb-1">{doc.label}</span>
+                      <img src={doc.src} alt={doc.label} className="h-20 w-full object-cover rounded-lg" />
+                    </div>
+                  ))}
+              </div>
+            )}
+
+            {/* Driver Salary & Advance Ledger */}
+            <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-3">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <h3 className="text-xs font-black uppercase text-slate-800 dark:text-slate-200">
+                  Driver Account &amp; Salary Ledger
+                </h3>
+                <div className="flex items-center gap-3 text-xs font-mono">
+                  <span className="text-emerald-600 font-bold">Credits: Rs {ledgerSummary.totalCredit.toLocaleString()}</span>
+                  <span className="text-rose-600 font-bold">Advances/Debits: Rs {ledgerSummary.totalDebit.toLocaleString()}</span>
+                  <span className="font-black text-slate-900 dark:text-white">
+                    Net: Rs {ledgerSummary.netBalance.toLocaleString()}
+                  </span>
+                </div>
+              </div>
+
+              <form onSubmit={handleAddLedgerEntry} className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+                <select
+                  value={ledgerForm.entryType}
+                  onChange={(e) => setLedgerForm({ ...ledgerForm, entryType: e.target.value })}
+                  className="h-9 px-2 rounded-xl border bg-slate-50 dark:bg-slate-800 text-xs font-semibold"
+                >
+                  <option value="SALARY_CREDIT">+ Monthly Salary Credit</option>
+                  <option value="TRIP_ALLOWANCE">+ Trip Allowance</option>
+                  <option value="ADVANCE_DEBIT">- Cash Advance / Kharcha</option>
+                  <option value="SALARY_PAID">- Salary Paid</option>
+                  <option value="DEDUCTION">- Deduction / Fine</option>
+                </select>
+                <Input
+                  value={ledgerForm.description}
+                  onChange={(e) => setLedgerForm({ ...ledgerForm, description: e.target.value })}
+                  placeholder="Description..."
+                  className="h-9 text-xs rounded-xl sm:col-span-2"
+                />
+                <Input
+                  type="number"
+                  min={1}
+                  value={ledgerForm.amount}
+                  onChange={(e) => setLedgerForm({ ...ledgerForm, amount: e.target.value })}
+                  placeholder="Amount (PKR)"
+                  className="h-9 text-xs font-mono rounded-xl"
+                />
+                <Button type="submit" size="sm" className="h-9 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold">
+                  + Post Entry
+                </Button>
+              </form>
+
+              {loadingLedger ? (
+                <p className="text-xs text-slate-400">Loading ledger entries...</p>
+              ) : driverLedger.length === 0 ? (
+                <p className="text-xs text-slate-400 italic">No ledger entries recorded yet for this driver.</p>
+              ) : (
+                <div className="max-h-44 overflow-y-auto rounded-lg border">
+                  <Table>
+                    <TableHeader className="bg-slate-50 dark:bg-slate-800">
+                      <TableRow>
+                        <TableHead className="text-[10px] font-bold">Date</TableHead>
+                        <TableHead className="text-[10px] font-bold">Type</TableHead>
+                        <TableHead className="text-[10px] font-bold">Description</TableHead>
+                        <TableHead className="text-[10px] font-bold text-right">Credit (+)</TableHead>
+                        <TableHead className="text-[10px] font-bold text-right">Debit (-)</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {driverLedger.map((entry: any) => (
+                        <TableRow key={entry.id} className="text-[11px]">
+                          <TableCell className="font-mono">{entry.date}</TableCell>
+                          <TableCell className="font-bold">{entry.entryType}</TableCell>
+                          <TableCell>{entry.description}</TableCell>
+                          <TableCell className="text-right font-mono text-emerald-600 font-bold">
+                            {entry.credit > 0 ? `Rs ${Number(entry.credit).toLocaleString()}` : "—"}
+                          </TableCell>
+                          <TableCell className="text-right font-mono text-rose-600 font-bold">
+                            {entry.debit > 0 ? `Rs ${Number(entry.debit).toLocaleString()}` : "—"}
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </div>
+              )}
             </div>
 
             <div>

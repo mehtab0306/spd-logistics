@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
 import prisma from "@/lib/prisma";
-import { hashPassword, validateAdminSession } from "@/lib/auth";
+import { hashPassword, validateAdminPermission, validateAdminSession } from "@/lib/auth";
 import { supabase, isSupabaseConfigured, generateUUID, safeUpsertCustomer, safeUpsertDriver } from "@/lib/supabase";
+import { resolveEffectivePermissions } from "@/lib/permissions";
 
 export const dynamic = 'force-dynamic';
 
@@ -13,7 +14,7 @@ const PROTECTED_EMAILS = [
 ];
 
 // Helper to retrieve user metadata stored in system_settings
-async function getUsersMetadata(): Promise<Record<string, { role?: string; phone?: string; status?: string }>> {
+async function getUsersMetadata(): Promise<Record<string, { role?: string; phone?: string; status?: string; permissions?: string[] }>> {
   if (!isSupabaseConfigured) return {};
   try {
     const { data } = await supabase
@@ -46,7 +47,7 @@ async function saveUsersMetadata(metadata: Record<string, any>) {
 
 export async function GET(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ["SUPER_ADMIN", "ADMIN"]);
+    const auth = await validateAdminPermission(request, "users_manage");
     if (auth.errorResponse) return auth.errorResponse;
 
     const { searchParams } = new URL(request.url);
@@ -71,14 +72,19 @@ export async function GET(request: Request) {
               row.id === PRIMARY_SUPER_ADMIN_ID ||
               row.email?.toLowerCase() === "spd@gmail.com";
             const meta = usersMeta[row.id] || usersMeta[row.email?.toLowerCase()] || {};
+            const resolvedRole = isPrimary ? "SUPER_ADMIN" : (meta.role || "ADMIN");
+            const effectivePerms = Array.from(
+              resolveEffectivePermissions(resolvedRole, meta.permissions)
+            );
 
             allUsers.push({
               id: row.id,
               name: row.full_name || (isPrimary ? "System Admin" : "Admin User"),
               email: row.email,
               phone: meta.phone || (isPrimary ? "0325 2024433" : ""),
-              role: isPrimary ? "SUPER_ADMIN" : (meta.role || "ADMIN"),
+              role: resolvedRole,
               status: meta.status || "ACTIVE",
+              permissions: effectivePerms,
               lastLoginAt: row.updated_at,
               createdAt: row.updated_at,
               customer: null,
@@ -222,12 +228,12 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ["SUPER_ADMIN", "ADMIN"]);
+    const auth = await validateAdminPermission(request, "users_manage");
     if (auth.errorResponse) return auth.errorResponse;
     const { session } = auth;
 
     const body = await request.json();
-    const { name, email, password, role = "STAFF", phone } = body;
+    const { name, email, password, role = "STAFF", phone, permissions } = body;
 
     if (!name || !email || !password) {
       return NextResponse.json(
@@ -309,7 +315,11 @@ export async function POST(request: Request) {
       });
     }
 
-    // Role is SUPER_ADMIN, ADMIN, or STAFF: Insert into Supabase admin_users
+    // Role is an Admin/Staff employee role: Insert into Supabase admin_users + store rights
+    const effectivePerms = Array.from(
+      resolveEffectivePermissions(role, Array.isArray(permissions) ? permissions : undefined)
+    );
+
     if (isSupabaseConfigured) {
       const { data: adminCreated, error: adminInsErr } = await supabase
         .from("admin_users")
@@ -333,12 +343,13 @@ export async function POST(request: Request) {
         );
       }
 
-      // Store metadata in system_settings
+      // Store metadata & granular rights in system_settings
       const meta = await getUsersMetadata();
       meta[newId] = {
         role: role || "STAFF",
         phone: phone?.trim() || "",
         status: "ACTIVE",
+        permissions: effectivePerms,
       };
       await saveUsersMetadata(meta);
 
@@ -366,6 +377,7 @@ export async function POST(request: Request) {
           phone: phone || "",
           role: role || "STAFF",
           status: "ACTIVE",
+          permissions: effectivePerms,
         },
       });
     }
@@ -385,12 +397,12 @@ export async function POST(request: Request) {
 
 export async function PUT(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ["SUPER_ADMIN", "ADMIN"]);
+    const auth = await validateAdminPermission(request, "users_manage");
     if (auth.errorResponse) return auth.errorResponse;
     const { session } = auth;
 
     const body = await request.json();
-    const { id, role, status, password, name, phone } = body;
+    const { id, role, status, password, name, phone, permissions } = body;
 
     if (!id) {
       return NextResponse.json({ success: false, error: "User ID is required" }, { status: 400 });
@@ -405,12 +417,12 @@ export async function PUT(request: Request) {
         .maybeSingle();
 
       if (adminRow) {
+        const isPrimary =
+          adminRow.id === PRIMARY_SUPER_ADMIN_ID ||
+          adminRow.email?.toLowerCase() === "spd@gmail.com";
+
         // Protect primary Super Admin role downgrade
-        if (
-          (adminRow.id === PRIMARY_SUPER_ADMIN_ID || adminRow.email?.toLowerCase() === "spd@gmail.com") &&
-          role &&
-          role !== "SUPER_ADMIN"
-        ) {
+        if (isPrimary && role && role !== "SUPER_ADMIN") {
           return NextResponse.json(
             { success: false, error: "Cannot change the role of the primary Super Admin account." },
             { status: 403 }
@@ -432,12 +444,22 @@ export async function PUT(request: Request) {
           return NextResponse.json({ success: false, error: updErr.message }, { status: 500 });
         }
 
-        // Update metadata
+        // Update metadata & granular rights
         const meta = await getUsersMetadata();
+        const nextRole = isPrimary ? "SUPER_ADMIN" : (role || meta[id]?.role || "ADMIN");
+        const nextPermissions = isPrimary
+          ? Array.from(resolveEffectivePermissions("SUPER_ADMIN"))
+          : Array.isArray(permissions)
+          ? permissions
+          : role
+          ? Array.from(resolveEffectivePermissions(nextRole))
+          : meta[id]?.permissions || Array.from(resolveEffectivePermissions(nextRole));
+
         meta[id] = {
-          role: role || meta[id]?.role || "ADMIN",
+          role: nextRole,
           phone: phone !== undefined ? phone : (meta[id]?.phone || ""),
-          status: status || meta[id]?.status || "ACTIVE",
+          status: isPrimary ? "ACTIVE" : (status || meta[id]?.status || "ACTIVE"),
+          permissions: nextPermissions,
         };
         await saveUsersMetadata(meta);
 
@@ -449,6 +471,7 @@ export async function PUT(request: Request) {
             email: adminRow.email,
             role: meta[id].role,
             status: meta[id].status,
+            permissions: nextPermissions,
           },
         });
       }

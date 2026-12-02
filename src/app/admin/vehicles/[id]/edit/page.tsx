@@ -23,7 +23,7 @@ import {
   getDeletedDriverIds,
   mergeLocalWithApi,
 } from "@/lib/local-persistence";
-import { safeUpsertVehicle, isSupabaseConfigured } from "@/lib/supabase";
+import { compressImageFile } from "@/lib/accounting-math";
 
 export default function EditVehiclePage() {
   const router = useRouter();
@@ -45,6 +45,15 @@ export default function EditVehiclePage() {
     model: "",
     year: "",
     capacity: "",
+    authorizedCapacity: "",
+    loadedCapacity: "",
+    fuelConsumptionKmPerLiter: "",
+    engineOilSpec: "",
+    gearOilSpec: "",
+    diffOilSpec: "",
+    tyreSize: "",
+    dualTankLiters: "",
+    documentPhotos: [] as string[],
     ownerName: "",
     currentLocation: "",
     route: "",
@@ -66,10 +75,9 @@ export default function EditVehiclePage() {
     try {
       const res = await fetch("/api/admin/drivers");
       const data = await res.json();
-      if (data.drivers) {
-        setDrivers(
-          mergeLocalWithApi(localDrv, data.drivers, deletedDrv, "cnic")
-        );
+      const apiDrv = data.data || data.drivers;
+      if (Array.isArray(apiDrv)) {
+        setDrivers(mergeLocalWithApi(localDrv, apiDrv, deletedDrv, "cnic"));
       }
     } catch (err) {
       console.error("Error fetching drivers:", err);
@@ -77,54 +85,46 @@ export default function EditVehiclePage() {
   };
 
   const fetchVehicle = async () => {
-    const localVeh = getStoredVehicles();
-    const localFound = localVeh.find((v: any) => v.id === vehicleId);
-    if (localFound) {
-      setFormData({
-        id: localFound.id,
-        vehicleNumber: localFound.vehicleNumber || localFound.registrationNumber || "",
-        registrationNumber: localFound.registrationNumber || "",
-        vehicleType: localFound.type || localFound.vehicleType || "Heavy Truck (22-Wheeler)",
-        make: localFound.make || "",
-        model: localFound.model || "",
-        year: localFound.year ? String(localFound.year) : "",
-        capacity: localFound.capacity ? String(localFound.capacity) : "",
-        ownerName: localFound.ownerName || "",
-        currentLocation: localFound.currentLocation || "",
-        route: localFound.route || "",
-        driverId: localFound.driverId || "",
-        status: localFound.status || "AVAILABLE",
-        notes: localFound.notes || "",
-      });
-    }
-
+    let found: any = null;
     try {
       const res = await fetch("/api/admin/vehicles");
       const data = await res.json();
-      if (data.vehicles && !localFound) {
-        const found = data.vehicles.find((v: any) => v.id === vehicleId);
-        if (found) {
-          setFormData({
-            id: found.id,
-            vehicleNumber: found.vehicleNumber || found.registrationNumber || "",
-            registrationNumber: found.registrationNumber || "",
-            vehicleType: found.type || found.vehicleType || "Heavy Truck (22-Wheeler)",
-            make: found.make || "",
-            model: found.model || "",
-            year: found.year ? String(found.year) : "",
-            capacity: found.capacity ? String(found.capacity) : "",
-            ownerName: found.ownerName || "",
-            currentLocation: found.currentLocation || "",
-            route: found.route || "",
-            driverId: found.driverId || "",
-            status: found.status || "AVAILABLE",
-            notes: found.notes || "",
-          });
-        }
-      }
-    } catch (err) {
-      console.error("Error fetching vehicle:", err);
-      if (!localFound) setFormError("Failed to load vehicle details.");
+      const list = data.data || data.vehicles || [];
+      found = list.find((v: any) => String(v.id) === String(vehicleId));
+    } catch {}
+
+    if (!found) {
+      found = getStoredVehicles().find((v: any) => String(v.id) === String(vehicleId));
+    }
+
+    if (found) {
+      setFormData({
+        id: found.id,
+        vehicleNumber: found.vehicleNumber || found.registrationNumber || "",
+        registrationNumber: found.registrationNumber || "",
+        vehicleType: found.type || found.vehicleType || "Heavy Truck (22-Wheeler)",
+        make: found.make || "",
+        model: found.model || "",
+        year: found.year ? String(found.year) : "",
+        capacity: found.capacity ? String(found.capacity) : "",
+        authorizedCapacity: found.authorizedCapacity ? String(found.authorizedCapacity) : "",
+        loadedCapacity: found.loadedCapacity ? String(found.loadedCapacity) : "",
+        fuelConsumptionKmPerLiter: found.fuelConsumptionKmPerLiter ? String(found.fuelConsumptionKmPerLiter) : "",
+        engineOilSpec: found.engineOilSpec || "",
+        gearOilSpec: found.gearOilSpec || "",
+        diffOilSpec: found.diffOilSpec || "",
+        tyreSize: found.tyreSize || "",
+        dualTankLiters: found.dualTankLiters ? String(found.dualTankLiters) : "",
+        documentPhotos: Array.isArray(found.documentPhotos) ? found.documentPhotos : [],
+        ownerName: found.ownerName || "",
+        currentLocation: found.currentLocation || "",
+        route: found.currentRoute || found.route || "",
+        driverId: found.driverId || "",
+        status: found.status || "AVAILABLE",
+        notes: found.notes || "",
+      });
+    } else {
+      setFormError("Failed to load vehicle details.");
     }
   };
 
@@ -141,62 +141,31 @@ export default function EditVehiclePage() {
     setSubmitting(true);
     try {
       const selectedDriver = drivers.find((d: any) => d.id === formData.driverId) || null;
-      const parsedCap = formData.capacity ? (String(formData.capacity).toLowerCase().includes("ton") ? formData.capacity : `${formData.capacity} Tons`) : "N/A";
       const payload = {
+        ...formData,
         id: vehicleId,
         vehicleNumber: formData.vehicleNumber.trim().toUpperCase(),
         registrationNumber: formData.registrationNumber.trim() || formData.vehicleNumber.trim().toUpperCase(),
-        vehicleType: formData.vehicleType,
-        type: formData.vehicleType,
-        make: formData.make.trim(),
-        model: formData.model.trim(),
         year: formData.year ? parseInt(formData.year) : null,
-        capacity: parsedCap,
-        ownerName: formData.ownerName.trim(),
-        currentLocation: formData.currentLocation.trim(),
-        route: formData.route.trim(),
         driverId: formData.driverId || null,
         driver: selectedDriver,
-        status: formData.status,
-        notes: formData.notes.trim(),
       };
 
-      // Save immediately to localStorage
-      saveStoredVehicle(payload);
-
-      // Direct Supabase update
-      if (isSupabaseConfigured) {
-        try {
-          await safeUpsertVehicle({
-            id: vehicleId,
-            vehicle_number: payload.vehicleNumber,
-            registration_number: payload.registrationNumber,
-            vehicle_type: payload.vehicleType,
-            capacity: parsedCap !== "N/A" ? parsedCap : null,
-            owner_name: payload.ownerName,
-            driver_name: selectedDriver?.name || null,
-            driver_phone: selectedDriver?.phone || null,
-            status: payload.status,
-          });
-        } catch (sbErr) {
-          console.warn("Supabase vehicle edit update warning:", sbErr);
-        }
+      const res = await fetch("/api/admin/vehicles", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || "Failed to update vehicle");
       }
 
-      try {
-        await fetch("/api/admin/vehicles", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-      } catch (apiErr) {
-        console.warn("Serverless PUT vehicle fallback to localStorage:", apiErr);
-      }
-
-      setFormSuccess("Record created successfully!");
+      saveStoredVehicle(json.data || payload);
+      setFormSuccess("Vehicle updated successfully!");
       setTimeout(() => {
         router.push("/admin/vehicles");
-      }, 500);
+      }, 600);
     } catch (err: any) {
       setFormError(err.message || "Failed to update vehicle");
     } finally {
@@ -397,6 +366,150 @@ export default function EditVehiclePage() {
               onChange={(e) => setFormData({ ...formData, capacity: e.target.value })}
               className="rounded-xl h-10 text-xs"
             />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Authorized Pass Capacity (Tons)
+            </Label>
+            <Input
+              value={formData.authorizedCapacity}
+              onChange={(e) => setFormData({ ...formData, authorizedCapacity: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Actual Loaded Capacity (Tons)
+            </Label>
+            <Input
+              value={formData.loadedCapacity}
+              onChange={(e) => setFormData({ ...formData, loadedCapacity: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Diesel Consumption (km / Litre)
+            </Label>
+            <Input
+              type="number"
+              step="0.1"
+              value={formData.fuelConsumptionKmPerLiter}
+              onChange={(e) => setFormData({ ...formData, fuelConsumptionKmPerLiter: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Dual Diesel Tank Capacity (Litres)
+            </Label>
+            <Input
+              value={formData.dualTankLiters}
+              onChange={(e) => setFormData({ ...formData, dualTankLiters: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Tyre Size &amp; Ply Rating
+            </Label>
+            <Input
+              value={formData.tyreSize}
+              onChange={(e) => setFormData({ ...formData, tyreSize: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Engine Oil Grade / Litres
+            </Label>
+            <Input
+              value={formData.engineOilSpec}
+              onChange={(e) => setFormData({ ...formData, engineOilSpec: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Gear Oil Grade / Litres
+            </Label>
+            <Input
+              value={formData.gearOilSpec}
+              onChange={(e) => setFormData({ ...formData, gearOilSpec: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Differential (Diff) Oil Spec
+            </Label>
+            <Input
+              value={formData.diffOilSpec}
+              onChange={(e) => setFormData({ ...formData, diffOilSpec: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="col-span-1 sm:col-span-2 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+            <div className="flex items-center justify-between">
+              <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+                Truck Pictures &amp; Papers ({formData.documentPhotos.length} / 6)
+              </Label>
+              {formData.documentPhotos.length < 6 && (
+                <label className="cursor-pointer text-xs font-bold text-spd-blue hover:underline bg-blue-50 px-2.5 py-1 rounded-lg border border-blue-200">
+                  + Upload Photo / Doc
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        try {
+                          const compressed = await compressImageFile(file, 1024, 0.72);
+                          if (compressed) {
+                            setFormData((prev) => ({
+                              ...prev,
+                              documentPhotos: [...prev.documentPhotos.slice(0, 5), compressed],
+                            }));
+                          }
+                        } catch {}
+                      }
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+              )}
+            </div>
+            {formData.documentPhotos.length > 0 && (
+              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                {formData.documentPhotos.map((src, i) => (
+                  <div key={i} className="relative rounded-lg overflow-hidden border h-16 bg-slate-100">
+                    <img src={src} alt={`Doc ${i + 1}`} className="w-full h-full object-cover" />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFormData((prev) => ({
+                          ...prev,
+                          documentPhotos: prev.documentPhotos.filter((_, idx) => idx !== i),
+                        }))
+                      }
+                      className="absolute top-0.5 right-0.5 bg-red-600 text-white rounded-full w-4 h-4 text-[10px] font-bold"
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </FormSectionCard>
 

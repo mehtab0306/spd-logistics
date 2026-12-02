@@ -25,7 +25,8 @@ import {
   saveStoredVehicle,
   mergeLocalWithApi,
 } from "@/lib/local-persistence";
-import { supabase, isSupabaseConfigured, safeUpsertVehicle, generateUUID } from "@/lib/supabase";
+import { compressImageFile } from "@/lib/accounting-math";
+import { generateUUID } from "@/lib/supabase";
 
 export default function NewVehiclePage() {
   const router = useRouter();
@@ -46,6 +47,15 @@ export default function NewVehiclePage() {
     model: "",
     year: "",
     capacity: "",
+    authorizedCapacity: "",
+    loadedCapacity: "",
+    fuelConsumptionKmPerLiter: "",
+    engineOilSpec: "",
+    gearOilSpec: "",
+    diffOilSpec: "",
+    tyreSize: "",
+    dualTankLiters: "",
+    documentPhotos: [] as string[],
     currentLocation: "",
     route: "",
     driverId: "",
@@ -83,7 +93,6 @@ export default function NewVehiclePage() {
     setSuccessMessage("");
 
     if (!formData.vehicleNumber.trim()) {
-      console.log("[NewVehicle] Validation warning: Vehicle number (plate) is missing");
       setFormError("Vehicle Registration Number (Plate) is required.");
       return;
     }
@@ -91,79 +100,36 @@ export default function NewVehiclePage() {
     setSubmitting(true);
     try {
       const uniqueId = generateUUID();
-      const timestamp = new Date().toISOString();
       const plate = formData.vehicleNumber.trim().toUpperCase();
       const selectedDrv = drivers.find((d) => String(d.id) === String(formData.driverId));
 
-      const parsedCap = formData.capacity ? (String(formData.capacity).toLowerCase().includes("ton") ? formData.capacity : `${formData.capacity} Tons`) : "N/A";
-      const newVehicleRecord = {
-        id: uniqueId,
-        vehicleNumber: plate,
-        registrationNumber: formData.registrationNumber.trim() || plate,
-        vehicleType: formData.vehicleType || "22-Wheeler Container Carrier",
-        type: formData.vehicleType || "22-Wheeler Container Carrier",
-        make: formData.make.trim() || "Hino",
-        model: formData.model.trim() || "700 Series",
-        year: formData.year ? parseInt(formData.year) : 2022,
-        capacity: parsedCap,
-        ownerType: formData.ownerType,
-        ownerName: formData.ownerType === "SPD Fleet (Own)" ? (formData.ownerName.trim() || "SPD Logistics Fleet") : (formData.transporterName.trim() || formData.ownerName.trim() || "Market Transporter"),
-        transporterName: formData.transporterName.trim() || null,
-        brokerReference: formData.brokerReference.trim() || null,
-        currentLocation: formData.currentLocation.trim() || "Lahore Terminal",
-        route: formData.route.trim() || "Lahore - Karachi Highway",
-        driverId: formData.driverId || null,
-        driver: selectedDrv ? { id: selectedDrv.id, name: selectedDrv.name, phone: selectedDrv.phone } : null,
-        status: formData.status || "AVAILABLE",
-        notes: formData.notes.trim() || null,
-        isLocal: true,
-        consignments: [],
-        createdAt: timestamp,
-        updatedAt: timestamp,
-      };
-
-      // 1. Enforce Cloud Database Persistence
-      if (isSupabaseConfigured) {
-        try {
-          const { success, data: sbData } = await safeUpsertVehicle({
-            vehicle_number: plate,
-            registration_number: formData.registrationNumber.trim() || plate,
-            vehicle_type: formData.vehicleType || "22-Wheeler Container Carrier",
-            capacity: parsedCap !== "N/A" ? parsedCap : null,
-            owner_type: formData.ownerType,
-            owner_name: newVehicleRecord.ownerName,
-            transporter_name: formData.transporterName.trim() || null,
-            broker_reference: formData.brokerReference.trim() || null,
-            driver_name: selectedDrv?.name || null,
-            driver_phone: selectedDrv?.phone || null,
-            status: formData.status || "AVAILABLE",
-            created_at: timestamp,
-          });
-          if (success && sbData?.id) {
-            newVehicleRecord.id = sbData.id;
-          }
-        } catch (sbErr) {
-          console.warn("Supabase vehicle new page save warning:", sbErr);
-        }
+      const res = await fetch("/api/admin/vehicles", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: uniqueId,
+          ...formData,
+          vehicleNumber: plate,
+          registrationNumber: formData.registrationNumber.trim() || plate,
+          ownerName:
+            formData.ownerType === "SPD Fleet (Own)"
+              ? formData.ownerName.trim() || "SPD Logistics Fleet"
+              : formData.transporterName.trim() || formData.ownerName.trim() || "Market Transporter",
+          driverName: selectedDrv?.name || null,
+          driverPhone: selectedDrv?.phone || null,
+        }),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || "Database Save Failed: Could not register vehicle.");
       }
 
-      // 2. Immediately save to localStorage (spd_vehicles & spd_local_vehicles)
-      saveStoredVehicle(newVehicleRecord);
-
-      // 3. Try sending to backend API wrapped in try/catch (do NOT rollback or throw on serverless failure)
-      try {
-        await fetch("/api/admin/vehicles", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(newVehicleRecord),
-        });
-      } catch (apiErr) {
-        console.warn("Serverless API fallback active — vehicle saved in localStorage:", apiErr);
-      }
+      const persisted = json.data || { ...formData, id: uniqueId, vehicleNumber: plate };
+      saveStoredVehicle(persisted);
 
       setSuccessMessage(`Record created successfully! Vehicle ${plate} registered.`);
       setTimeout(() => {
-        router.push(`/admin/vehicles?highlight=${uniqueId}`);
+        router.push(`/admin/vehicles?highlight=${persisted.id || uniqueId}`);
       }, 900);
     } catch (err: any) {
       console.error("[NewVehicle] Error:", err);
@@ -399,6 +365,150 @@ export default function NewVehiclePage() {
               onChange={(e) => setFormData({ ...formData, capacity: e.target.value })}
               className="rounded-xl h-10 text-xs"
             />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Authorized Pass Capacity (Tons)
+            </Label>
+            <Input
+              value={formData.authorizedCapacity}
+              onChange={(e) => setFormData({ ...formData, authorizedCapacity: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Actual Loaded Capacity (Tons)
+            </Label>
+            <Input
+              value={formData.loadedCapacity}
+              onChange={(e) => setFormData({ ...formData, loadedCapacity: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Diesel Consumption (km / Litre)
+            </Label>
+            <Input
+              type="number"
+              step="0.1"
+              value={formData.fuelConsumptionKmPerLiter}
+              onChange={(e) => setFormData({ ...formData, fuelConsumptionKmPerLiter: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Dual Diesel Tank Capacity (Litres)
+            </Label>
+            <Input
+              value={formData.dualTankLiters}
+              onChange={(e) => setFormData({ ...formData, dualTankLiters: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Tyre Size &amp; Ply Rating
+            </Label>
+            <Input
+              value={formData.tyreSize}
+              onChange={(e) => setFormData({ ...formData, tyreSize: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Engine Oil Grade / Litres
+            </Label>
+            <Input
+              value={formData.engineOilSpec}
+              onChange={(e) => setFormData({ ...formData, engineOilSpec: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Gear Oil Grade / Litres
+            </Label>
+            <Input
+              value={formData.gearOilSpec}
+              onChange={(e) => setFormData({ ...formData, gearOilSpec: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="space-y-1.5">
+            <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+              Differential (Diff) Oil Spec
+            </Label>
+            <Input
+              value={formData.diffOilSpec}
+              onChange={(e) => setFormData({ ...formData, diffOilSpec: e.target.value })}
+              className="rounded-xl h-10 text-xs"
+            />
+          </div>
+
+          <div className="col-span-1 sm:col-span-2 pt-2 border-t border-slate-100 dark:border-slate-800 space-y-2">
+            <div className="flex items-center justify-between">
+              <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
+                Truck Pictures &amp; Papers ({formData.documentPhotos.length} / 6)
+              </Label>
+              {formData.documentPhotos.length < 6 && (
+                <label className="cursor-pointer text-xs font-bold text-spd-blue hover:underline bg-blue-50 px-2.5 py-1 rounded-lg border border-blue-200">
+                  + Upload Photo / Doc
+                  <input
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        try {
+                          const compressed = await compressImageFile(file, 1024, 0.72);
+                          if (compressed) {
+                            setFormData((prev) => ({
+                              ...prev,
+                              documentPhotos: [...prev.documentPhotos.slice(0, 5), compressed],
+                            }));
+                          }
+                        } catch {}
+                      }
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+              )}
+            </div>
+            {formData.documentPhotos.length > 0 && (
+              <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                {formData.documentPhotos.map((src, i) => (
+                  <div key={i} className="relative rounded-lg overflow-hidden border h-16 bg-slate-100">
+                    <img src={src} alt={`Doc ${i + 1}`} className="w-full h-full object-cover" />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFormData((prev) => ({
+                          ...prev,
+                          documentPhotos: prev.documentPhotos.filter((_, idx) => idx !== i),
+                        }))
+                      }
+                      className="absolute top-0.5 right-0.5 bg-red-600 text-white rounded-full w-4 h-4 text-[10px] font-bold"
+                    >
+                      ×
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         </FormSectionCard>
 

@@ -28,7 +28,18 @@ import {
   getDeletedVehicleIds,
   mergeLocalWithApi,
 } from "@/lib/local-persistence";
-import { supabase, isSupabaseConfigured, safeUpsertDriver } from "@/lib/supabase";
+import { compressImageFile } from "@/lib/accounting-math";
+import { supabase, isSupabaseConfigured } from "@/lib/supabase";
+
+const LICENSE_OPTIONS = ["HTV", "LTV", "PSV", "Motorcar / Jeep", "Motorcycle"];
+const VEHICLE_TYPE_OPTIONS = [
+  "22-Wheeler Trailer",
+  "Container Carrier",
+  "10-Wheeler Truck",
+  "6-Wheeler Mazda",
+  "Open Body Truck",
+  "Pickup / Shehzore",
+];
 
 export default function EditDriverPage() {
   const router = useRouter();
@@ -42,12 +53,23 @@ export default function EditDriverPage() {
     id: "",
     name: "",
     designation: "Fleet Driver",
+    driverRank: "Senior Driver",
+    employmentType: "Permanent",
+    joiningDate: "",
+    experienceYears: "",
+    licenseTypes: [] as string[],
+    customLicenseType: "",
+    drivenVehicleTypes: [] as string[],
     salary: "",
     salaryBasis: "Monthly Salary",
     phone: "",
     cnic: "",
     licenseNumber: "",
     licenseExpiry: "",
+    cnicFrontPhoto: "",
+    cnicBackPhoto: "",
+    licenseFrontPhoto: "",
+    licenseBackPhoto: "",
     address: "",
     emergencyContact: "",
     assignedVehicleId: "",
@@ -68,8 +90,6 @@ export default function EditDriverPage() {
     const fetchData = async () => {
       try {
         setLoading(true);
-
-        // Fetch vehicles
         let apiVehicles: any[] = [];
         try {
           const vRes = await fetch("/api/admin/vehicles");
@@ -80,31 +100,42 @@ export default function EditDriverPage() {
         } catch {}
         setVehicles(mergeLocalWithApi(getStoredVehicles(), apiVehicles, getDeletedVehicleIds(), "registrationNumber"));
 
-        // Fetch driver from local storage first, then API
-        let found: any = getStoredDrivers().find((d: any) => String(d.id) === String(driverId));
-
+        let found: any = null;
+        try {
+          const res = await fetch("/api/admin/drivers");
+          const data = await res.json();
+          if (data.success && Array.isArray(data.data)) {
+            found = data.data.find((d: any) => String(d.id) === String(driverId));
+          }
+        } catch {}
         if (!found) {
-          try {
-            const res = await fetch(`/api/admin/drivers?id=${driverId}`);
-            const data = await res.json();
-            if (data.success && data.data) {
-              found = data.data;
-            }
-          } catch {}
+          found = getStoredDrivers().find((d: any) => String(d.id) === String(driverId));
         }
 
         if (found) {
           const photoUrl = found.photo || found.user?.avatar || "";
+          const lTypes = Array.isArray(found.licenseTypes) ? found.licenseTypes : [];
           setFormData({
             id: found.id,
             name: found.name || "",
             designation: found.designation || "Fleet Driver",
+            driverRank: found.driverRank || "Senior Driver",
+            employmentType: found.employmentType || "Permanent",
+            joiningDate: found.joiningDate ? String(found.joiningDate).slice(0, 10) : "",
+            experienceYears: found.experienceYears ? String(found.experienceYears) : "",
+            licenseTypes: lTypes.filter((t: string) => LICENSE_OPTIONS.includes(t)),
+            customLicenseType: lTypes.filter((t: string) => !LICENSE_OPTIONS.includes(t)).join(", "),
+            drivenVehicleTypes: Array.isArray(found.drivenVehicleTypes) ? found.drivenVehicleTypes : [],
             salary: found.salary ? String(found.salary) : "",
             salaryBasis: found.salaryBasis || found.salary_basis || "Monthly Salary",
             phone: found.phone || found.contact || "",
             cnic: found.cnic || "",
             licenseNumber: found.licenseNumber || "",
-            licenseExpiry: found.licenseExpiry ? found.licenseExpiry.slice(0, 10) : "",
+            licenseExpiry: found.licenseExpiry ? String(found.licenseExpiry).slice(0, 10) : "",
+            cnicFrontPhoto: found.cnicFrontPhoto || "",
+            cnicBackPhoto: found.cnicBackPhoto || "",
+            licenseFrontPhoto: found.licenseFrontPhoto || "",
+            licenseBackPhoto: found.licenseBackPhoto || "",
             address: found.address || "",
             emergencyContact: found.emergencyContact || "",
             assignedVehicleId: found.assignedVehicleId || "",
@@ -156,14 +187,29 @@ export default function EditDriverPage() {
           if (publicUrlData?.publicUrl) {
             return publicUrlData.publicUrl;
           }
-        } else {
-          console.warn("Supabase driver avatar upload error:", uploadError);
         }
-      } catch (err) {
-        console.warn("Supabase driver avatar upload fallback:", err);
-      }
+      } catch {}
     }
-    return "";
+    try {
+      return await compressImageFile(file, 768, 0.72);
+    } catch {
+      return "";
+    }
+  };
+
+  const handleDocPhotoUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    field: "cnicFrontPhoto" | "cnicBackPhoto" | "licenseFrontPhoto" | "licenseBackPhoto"
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const compressed = await compressImageFile(file, 1024, 0.72);
+      if (compressed) {
+        setFormData((prev) => ({ ...prev, [field]: compressed }));
+      }
+    } catch {}
+    e.target.value = "";
   };
 
   const vehicleOptions: SearchableOption[] = vehicles.map((v) => ({
@@ -180,14 +226,7 @@ export default function EditDriverPage() {
     setSuccessMessage("");
 
     if (!formData.name.trim()) {
-      console.log("[EditDriver] Validation warning: Driver name missing");
       setFormError("Driver name is required.");
-      setSubmitting(false);
-      return;
-    }
-    if (!formData.phone.trim()) {
-      console.log("[EditDriver] Validation warning: Contact phone missing");
-      setFormError("Contact phone number is required.");
       setSubmitting(false);
       return;
     }
@@ -200,43 +239,28 @@ export default function EditDriverPage() {
         finalPhotoUrl = await handleUploadPhoto(photoFile);
       }
 
+      const combinedLicenseTypes = [
+        ...formData.licenseTypes,
+        ...(formData.customLicenseType.trim() ? [formData.customLicenseType.trim()] : []),
+      ];
+
       const payload = {
         ...formData,
+        licenseTypes: combinedLicenseTypes,
         id: driverId,
         photo: finalPhotoUrl || null,
       };
 
-      // Immediately update localStorage
-      saveStoredDriver(payload);
-
-      // Supabase cloud direct update
-      if (isSupabaseConfigured) {
-        try {
-          await safeUpsertDriver({
-            id: driverId,
-            name: payload.name,
-            phone: payload.phone || null,
-            cnic: payload.cnic || null,
-            license_number: payload.licenseNumber || null,
-            vehicle_number: payload.vehicleNumber || null,
-            designation: payload.designation,
-            salary: payload.salary ? Number(payload.salary) : null,
-            salary_basis: payload.salaryBasis,
-            status: payload.status || "Active",
-            avatar_url: finalPhotoUrl || null,
-          });
-        } catch (sbErr) {
-          console.warn("Supabase driver update warning:", sbErr);
-        }
+      const res = await fetch("/api/admin/drivers", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || "Failed to update driver.");
       }
-
-      try {
-        await fetch("/api/admin/drivers", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
-      } catch {}
+      saveStoredDriver(json.data || payload);
 
       setSuccessMessage(`Record updated successfully! Driver ${formData.name} saved.`);
       setTimeout(() => {
@@ -495,19 +519,18 @@ export default function EditDriverPage() {
           </div>
         </FormSectionCard>
 
-        {/* SECTION 3: LICENSE & EMERGENCY CONTACT */}
+        {/* SECTION 3: LICENSE, EXPERIENCE & DOCUMENTS */}
         <FormSectionCard
-          title="License & Emergency Contact"
-          description="Commercial driver license permits and next-of-kin contacts"
+          title="License, Rank, Experience & Document Scans"
+          description="Permits, vehicle class proficiency, seniority rank, joining date, and compressed ID/license photos"
           icon={FileText}
         >
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
             <div className="space-y-1.5">
               <Label className="text-xs font-bold uppercase text-slate-700 dark:text-slate-300">
-                Driving License Number *
+                Driving License Number (Optional)
               </Label>
               <Input
-                required
                 value={formData.licenseNumber}
                 onChange={(e) => setFormData({ ...formData, licenseNumber: e.target.value })}
                 className="rounded-xl h-10 text-xs"
@@ -536,6 +559,175 @@ export default function EditDriverPage() {
                 className="rounded-xl h-10 text-xs"
               />
             </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-bold uppercase text-slate-700 dark:text-slate-300">
+                Driver Rank / Grade
+              </Label>
+              <select
+                value={formData.driverRank}
+                onChange={(e) => setFormData({ ...formData, driverRank: e.target.value })}
+                className="w-full h-10 px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold"
+              >
+                <option value="Senior Driver">Senior Driver</option>
+                <option value="Junior Driver">Junior Driver</option>
+                <option value="Helper / Cleaner">Helper / Cleaner</option>
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-bold uppercase text-slate-700 dark:text-slate-300">
+                Employment Classification
+              </Label>
+              <select
+                value={formData.employmentType}
+                onChange={(e) => setFormData({ ...formData, employmentType: e.target.value })}
+                className="w-full h-10 px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold"
+              >
+                <option value="Permanent">Permanent Staff</option>
+                <option value="New">New / Probation</option>
+                <option value="Contract">Trip / Contract Basis</option>
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-bold uppercase text-slate-700 dark:text-slate-300">
+                Joining Date &amp; Experience (Yrs)
+              </Label>
+              <div className="flex items-center gap-2">
+                <Input
+                  type="date"
+                  value={formData.joiningDate}
+                  onChange={(e) => setFormData({ ...formData, joiningDate: e.target.value })}
+                  className="rounded-xl h-10 text-xs flex-1"
+                />
+                <Input
+                  type="number"
+                  min={0}
+                  max={50}
+                  placeholder="Yrs"
+                  value={formData.experienceYears}
+                  onChange={(e) => setFormData({ ...formData, experienceYears: e.target.value })}
+                  className="rounded-xl h-10 text-xs w-20"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* License Types */}
+          <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2">
+            <Label className="text-xs font-bold uppercase text-slate-700 dark:text-slate-300 block">
+              Held License Categories
+            </Label>
+            <div className="flex flex-wrap gap-2 items-center">
+              {LICENSE_OPTIONS.map((opt) => {
+                const checked = formData.licenseTypes.includes(opt);
+                return (
+                  <button
+                    key={opt}
+                    type="button"
+                    onClick={() =>
+                      setFormData((prev) => ({
+                        ...prev,
+                        licenseTypes: checked
+                          ? prev.licenseTypes.filter((x) => x !== opt)
+                          : [...prev.licenseTypes, opt],
+                      }))
+                    }
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors ${
+                      checked
+                        ? "bg-spd-blue text-white border-spd-blue"
+                        : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700"
+                    }`}
+                  >
+                    {opt}
+                  </button>
+                );
+              })}
+              <Input
+                value={formData.customLicenseType}
+                onChange={(e) => setFormData({ ...formData, customLicenseType: e.target.value })}
+                placeholder="Custom permit..."
+                className="rounded-xl h-8 text-xs w-44"
+              />
+            </div>
+          </div>
+
+          {/* Driven Vehicle Types */}
+          <div className="pt-3 space-y-2">
+            <Label className="text-xs font-bold uppercase text-slate-700 dark:text-slate-300 block">
+              Driven Vehicle Experience
+            </Label>
+            <div className="flex flex-wrap gap-2">
+              {VEHICLE_TYPE_OPTIONS.map((vType) => {
+                const active = formData.drivenVehicleTypes.includes(vType);
+                return (
+                  <button
+                    key={vType}
+                    type="button"
+                    onClick={() =>
+                      setFormData((prev) => ({
+                        ...prev,
+                        drivenVehicleTypes: active
+                          ? prev.drivenVehicleTypes.filter((x) => x !== vType)
+                          : [...prev.drivenVehicleTypes, vType],
+                      }))
+                    }
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors ${
+                      active
+                        ? "bg-emerald-600 text-white border-emerald-600"
+                        : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700"
+                    }`}
+                  >
+                    {vType}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Compressed Document Scans */}
+          <div className="pt-4 border-t border-slate-100 dark:border-slate-800 grid grid-cols-2 sm:grid-cols-4 gap-3">
+            {(
+              [
+                { key: "cnicFrontPhoto", label: "CNIC Front Pic" },
+                { key: "cnicBackPhoto", label: "CNIC Back Pic" },
+                { key: "licenseFrontPhoto", label: "License Front Pic" },
+                { key: "licenseBackPhoto", label: "License Back Pic" },
+              ] as const
+            ).map((doc) => {
+              const val = formData[doc.key];
+              return (
+                <div key={doc.key} className="p-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 text-center space-y-1.5">
+                  <span className="text-[10px] font-bold uppercase text-slate-600 dark:text-slate-300 block">
+                    {doc.label}
+                  </span>
+                  {val ? (
+                    <div className="relative">
+                      <img src={val} alt={doc.label} className="h-16 w-full object-cover rounded-lg" />
+                      <button
+                        type="button"
+                        onClick={() => setFormData((prev) => ({ ...prev, [doc.key]: "" }))}
+                        className="absolute top-1 right-1 bg-red-600 text-white rounded-full w-4 h-4 text-[10px] font-bold"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ) : (
+                    <label className="cursor-pointer inline-flex items-center justify-center gap-1 text-[11px] font-bold text-spd-blue hover:underline py-3">
+                      <Camera className="w-3.5 h-3.5" />
+                      <span>Upload</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) => handleDocPhotoUpload(e, doc.key)}
+                      />
+                    </label>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </FormSectionCard>
 

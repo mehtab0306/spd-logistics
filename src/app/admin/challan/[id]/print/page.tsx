@@ -22,53 +22,37 @@ export default function SingleChallanPrintPage() {
       }
 
       let found: any = null;
-      const stored = getStoredChallans();
-
-      // Search stored challans by id or challanNumber
-      found = stored.find(
-        (c: any) =>
-          String(c.id).toLowerCase() === id.toLowerCase() ||
-          String(c.challanNumber || "").toLowerCase() === id.toLowerCase()
-      );
-
-      if (!found) {
-        try {
-          const res = await fetch("/api/admin/challan");
-          const data = await res.json();
-          const apiList = Array.isArray(data.data)
-            ? data.data
-            : Array.isArray(data.challans)
-            ? data.challans
-            : [];
-          found = apiList.find(
-            (c: any) =>
-              String(c.id).toLowerCase() === id.toLowerCase() ||
-              String(c.challanNumber || "").toLowerCase() === id.toLowerCase()
-          );
-        } catch (err) {
-          console.error("Failed fetching challan from API:", err);
+      try {
+        const res = await fetch(`/api/admin/challan?id=${encodeURIComponent(id)}`);
+        const data = await res.json();
+        if (res.ok && data.success && (data.data || data.challan)) {
+          found = data.data || data.challan;
         }
+      } catch (err) {
+        console.error("Failed fetching challan from API:", err);
       }
 
-      // If still not found, construct fallback matching the requested ID
       if (!found) {
-        const allBilties = getStoredBilties();
+        const stored = getStoredChallans();
+        found = stored.find(
+          (c: any) =>
+            String(c.id).toLowerCase() === id.toLowerCase() ||
+            String(c.challanNumber || "").toLowerCase() === id.toLowerCase()
+        );
+      }
+
+      if (!found) {
         found = {
-          id: id,
-          challanNumber: id.startsWith("CHL") ? id : `CHL-${id}`,
+          id,
+          challanNumber: id,
           dispatchDate: new Date().toISOString(),
-          origin: "Lahore",
-          destination: "Karachi",
-          truckNumber: "LES-8921",
-          driverName: "Muhammad Khan",
-          driverPhone: "0301 5566778",
+          origin: "",
+          destination: "",
+          truckNumber: "Pending",
+          driverName: "Pending",
           status: "IN_TRANSIT",
           hiringMode: "COMPANY_FLEET",
-          consignments: allBilties.slice(0, 4),
-          truckFreight: 180000,
-          advancePaidToDriver: 120000,
-          driverBalancePayable: 60000,
-          totalBiltyFreight: 220000,
+          consignments: [],
         };
       }
 

@@ -570,16 +570,14 @@ export default function DeliveryPage() {
                   <th className="p-3">Route / Hub</th>
                   <th className="p-3">Consignee / Receiver</th>
                   <th className="p-3">Goods / Packages</th>
-                  <th className="p-3 text-right">Freight &amp; Balance</th>
-                  <th className="p-3 text-center">Status</th>
+                  <th className="p-3 text-center">Handover Status</th>
                   <th className="p-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {filteredDeliveries.map((b) => {
                   const isDelivered = isDeliveredStatus(b.shipmentStatus);
-                  const remaining = b.remainingBalance || 0;
-                  const hasPod = Boolean(b.podPhoto || b.podImage || b.hasPod || isDelivered);
+                  const isPartial = String(b.shipmentStatus || "").toUpperCase() === "PARTIAL_DELIVERY";
 
                   return (
                     <tr
@@ -613,9 +611,6 @@ export default function DeliveryPage() {
                         <span className="font-semibold text-slate-800 dark:text-slate-200 block">
                           {b.receiverName || "Consignee Handover"}
                         </span>
-                        <span className="text-[10px] font-mono text-slate-500 block">
-                          {b.receiverPhone || "No phone"}
-                        </span>
                         <span className="text-[10px] text-slate-400 truncate max-w-xs block">
                           {b.deliveryAddress || b.receiverAddress || "Local Warehouse Pick-up"}
                         </span>
@@ -623,23 +618,10 @@ export default function DeliveryPage() {
 
                       <td className="p-3">
                         <span className="font-semibold text-slate-800 dark:text-slate-200 block">
-                          {b.packageDetails || "Commercial Merchandise"}
+                          {b.packageDetails || "General Cargo"}
                         </span>
                         <span className="text-[10px] text-slate-500">
                           {b.quantity || 1} Pkgs &bull; {b.weight || 0} kg
-                        </span>
-                      </td>
-
-                      <td className="p-3 text-right">
-                        <span className="font-bold font-mono text-slate-900 dark:text-white block">
-                          {formatCurrency(b.totalAmount || b.freight || 0)}
-                        </span>
-                        <span
-                          className={`text-[10px] font-mono font-bold block ${
-                            remaining <= 0 ? "text-emerald-600" : "text-amber-600"
-                          }`}
-                        >
-                          {remaining <= 0 ? "Paid In Full" : `Due: ${formatCurrency(remaining)}`}
                         </span>
                       </td>
 
@@ -648,10 +630,12 @@ export default function DeliveryPage() {
                           className={`px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase ${
                             isDelivered
                               ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
-                              : "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300"
+                              : isPartial
+                                ? "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300"
+                                : "bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300"
                           }`}
                         >
-                          {b.shipmentStatus || "READY_FOR_DELIVERY"}
+                          {isDelivered ? "Delivered" : isPartial ? "Partial" : "Ready"}
                         </span>
                       </td>
 
@@ -712,14 +696,14 @@ export default function DeliveryPage() {
 
       {/* CONFIRM DELIVERY MODAL */}
       <Dialog open={!!deliveryModalBilty} onOpenChange={() => setDeliveryModalBilty(null)}>
-        <DialogContent className="max-w-md rounded-2xl p-6 bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800">
+        <DialogContent className="max-w-md max-h-[90vh] overflow-y-auto rounded-2xl p-6 bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800">
           <DialogHeader>
             <DialogTitle className="text-lg font-black text-slate-900 dark:text-white flex items-center gap-2">
               <CheckCircle2 className="w-5 h-5 text-emerald-600" />
               Confirm Delivery &amp; Handover
             </DialogTitle>
             <DialogDescription className="text-xs text-slate-500">
-              Record consignee verification details, settle freight balance, and release shipment.
+              Record consignee verification details and confirm consignment handover.
             </DialogDescription>
           </DialogHeader>
 
@@ -739,15 +723,15 @@ export default function DeliveryPage() {
                   </span>
                 </div>
                 <div className="flex justify-between">
+                  <span className="text-slate-500 font-bold">Consignee (Receiver):</span>
+                  <span className="font-semibold text-slate-700 dark:text-slate-200">
+                    {deliveryModalBilty.receiverName}
+                  </span>
+                </div>
+                <div className="flex justify-between">
                   <span className="text-slate-500 font-bold">Destination:</span>
                   <span className="font-semibold text-slate-700 dark:text-slate-200">
                     {deliveryModalBilty.destination}
-                  </span>
-                </div>
-                <div className="flex justify-between pt-1 border-t border-slate-200 dark:border-slate-700">
-                  <span className="text-slate-500 font-bold">Remaining Balance Due:</span>
-                  <span className="font-mono font-black text-amber-600">
-                    {formatCurrency(deliveryModalBilty.remainingBalance || 0)}
                   </span>
                 </div>
               </div>
@@ -844,29 +828,6 @@ export default function DeliveryPage() {
                   className="rounded-xl h-10 text-xs"
                 />
               </div>
-
-              {(deliveryModalBilty.remainingBalance || 0) > 0 && (
-                <div className="p-3 bg-amber-50 dark:bg-amber-950/30 rounded-xl border border-amber-200 dark:border-amber-800 flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    id="collectRemaining"
-                    checked={deliveryData.collectRemainingAmount}
-                    onChange={(e) =>
-                      setDeliveryData({
-                        ...deliveryData,
-                        collectRemainingAmount: e.target.checked,
-                      })
-                    }
-                    className="rounded accent-emerald-600 w-4 h-4 cursor-pointer"
-                  />
-                  <label
-                    htmlFor="collectRemaining"
-                    className="text-xs font-bold text-amber-900 dark:text-amber-200 cursor-pointer"
-                  >
-                    Collect remaining balance of {formatCurrency(deliveryModalBilty.remainingBalance)} at delivery
-                  </label>
-                </div>
-              )}
 
               <DialogFooter className="pt-2">
                 <Button

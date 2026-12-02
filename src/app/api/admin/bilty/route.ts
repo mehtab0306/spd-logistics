@@ -1,41 +1,39 @@
 import { NextResponse } from 'next/server';
 import prisma from '@/lib/prisma';
-import { validateAdminSession } from '@/lib/auth';
+import { validateAdminPermission, validateAdminSession } from '@/lib/auth';
+import { hasPermission } from '@/lib/permissions';
 import { createSystemNotification } from '@/lib/notifications';
 import { sendEventEmail } from '@/lib/mailer';
 import { saveCentralRecord, getCentralCollection, deleteCentralRecord } from '@/lib/server-store';
 import { supabase, isSupabaseConfigured, generateUUID, isValidUUID } from '@/lib/supabase';
+import {
+  SETTING_KEYS,
+  readCloudSetting,
+  writeCloudSetting,
+  checkAndMarkIdempotencyKey,
+  recordIdempotencyResult,
+  getNextSequentialNumber,
+} from '@/lib/cloud-meta';
+import { calculateConsignmentFinancials, formatActualCargoItems } from '@/lib/accounting-math';
 
 export const dynamic = 'force-dynamic';
 
-// Generate unique sequential Bilty number
-async function generateBiltyNumber(warehouse: string = 'LHR'): Promise<string> {
-  let cleanPrefix = 'SPD-';
-  let count = Math.floor(100 + Math.random() * 900);
-  try {
-    const prefixSetting = await prisma.setting.findUnique({ where: { key: 'biltyPrefix' } });
-    const rawPrefix = prefixSetting?.value?.trim() || 'SPD';
-    cleanPrefix = rawPrefix.endsWith('-') ? rawPrefix : `${rawPrefix}-`;
-    count = await prisma.consignment.count();
-  } catch (err) {
-    console.warn('[Bilty Number Generation DB Notice]', err);
-  }
+function findMetaRecord(metaMap: Record<string, any>, id?: string, biltyNumber?: string) {
+  if (!metaMap || typeof metaMap !== 'object') return {};
+  if (id && metaMap[id]) return metaMap[id];
+  if (biltyNumber && metaMap[biltyNumber]) return metaMap[biltyNumber];
+  const hit = Object.values(metaMap).find(
+    (m: any) =>
+      m &&
+      ((id && String(m.id || '') === String(id)) ||
+        (biltyNumber && String(m.biltyNumber || '').toUpperCase() === String(biltyNumber).toUpperCase()))
+  );
+  return hit || {};
+}
 
-  const code = warehouse.toUpperCase().includes('KARACHI') || warehouse === 'KHI' ? 'KHI' : 'LHR';
-  const year = new Date().getFullYear();
-  const seq = String(count + 1).padStart(4, '0');
-  const candidate = `${cleanPrefix}${code}-${year}-${seq}`;
-  
-  try {
-    const exists = await prisma.consignment.findUnique({ where: { biltyNumber: candidate } });
-    if (exists) {
-      const randomSuffix = Math.floor(1000 + Math.random() * 9000);
-      return `${cleanPrefix}${code}-${year}-${randomSuffix}`;
-    }
-  } catch (err) {
-    // Return candidate safely if DB unavailable
-  }
-  return candidate;
+// Generate purely sequential numeric Bilty number (no unwanted year/city prefixes)
+async function generateBiltyNumber(): Promise<string> {
+  return getNextSequentialNumber('BILTY', true);
 }
 
 // Generate unique sequential Tracking ID (e.g. SPD-2026-000125)
@@ -69,11 +67,15 @@ async function generateTrackingId(): Promise<string> {
 
 export async function GET(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
+    const auth = await validateAdminPermission(request, 'bilty_view');
     if (auth.errorResponse) return auth.errorResponse;
     const { session } = auth;
 
     const { searchParams } = new URL(request.url);
+    if (searchParams.get('nextNumber') === '1') {
+      const nextNum = await getNextSequentialNumber('BILTY', false);
+      return NextResponse.json({ success: true, nextNumber: nextNum });
+    }
     const id = searchParams.get('id');
 
     if (id) {
@@ -237,6 +239,9 @@ export async function GET(request: Request) {
       }
     }
 
+    // Read extended cloud metadata once for enrichment
+    const biltyMetaMap = await readCloudSetting<Record<string, any>>(SETTING_KEYS.BILTY_META, {});
+
     // Merge Supabase PostgreSQL bilties collection
     if (isSupabaseConfigured) {
       try {
@@ -246,40 +251,61 @@ export async function GET(request: Request) {
           .order('created_at', { ascending: false });
         if (Array.isArray(sbData) && sbData.length > 0) {
           for (const r of sbData) {
+            const isRowDeleted = Boolean(r.is_deleted) || String(r.status || '').toUpperCase() === 'DELETED';
+            if (status === 'DELETED') {
+              if (!isRowDeleted) continue;
+            } else {
+              if (isRowDeleted) continue;
+            }
+
             const bId = String(r.id || '');
             const bNo = String(r.bilty_number || '');
             if (bId && !existingIds.has(bId) && !existingIds.has(bNo)) {
+              const meta = findMetaRecord(biltyMetaMap, bId, bNo);
+              const cargoSummary = formatActualCargoItems(meta);
+              const totalPkgs = Number(r.total_packages ?? r.packages_count ?? meta.packagesCount ?? cargoSummary.totalPackages) || 1;
+              const weightVal = Number(r.actual_weight ?? r.weight ?? meta.weight ?? cargoSummary.totalWeight) || 0;
+              const grandTotalVal = Number(meta.totalAmount ?? r.freight_amount ?? r.total_freight ?? 0);
+              const freightBaseVal = Number(meta.freightAmount ?? r.freight_amount ?? r.total_freight ?? 0);
+              const paidVal = Number(r.advance_paid ?? meta.paidAmount ?? 0);
+              const remVal = Number(r.remaining_balance ?? meta.remainingBalance ?? Math.max(0, grandTotalVal - paidVal));
+
               consignments.unshift({
+                ...meta,
                 id: r.id || r.bilty_number,
                 biltyNumber: r.bilty_number || r.id,
-                trackingId: r.bilty_number || r.id,
-                date: r.booking_date || r.created_at || new Date().toISOString(),
-                bookingDate: r.booking_date || r.created_at || new Date().toISOString(),
-                senderName: r.sender_name || 'Walk-in Shipper',
-                senderPhone: r.sender_phone || '',
-                receiverName: r.receiver_name || 'Consignee',
-                receiverPhone: r.receiver_phone || '',
-                origin: r.origin_station || r.origin || 'Lahore',
-                destination: r.destination_station || r.destination || 'Karachi',
-                packageDetails: r.item_description || 'General Cargo',
-                itemDescription: r.item_description || 'General Cargo',
-                quantity: r.packages_count || 1,
-                packagesCount: r.packages_count || 1,
-                weight: r.weight || 0,
-                freight: Number(r.freight_amount ?? r.total_freight ?? 0),
-                freightAmount: Number(r.freight_amount ?? r.total_freight ?? 0),
-                totalFreight: Number(r.freight_amount ?? r.total_freight ?? 0),
-                totalAmount: Number(r.freight_amount ?? r.total_freight ?? 0),
-                advancePaid: Number(r.advance_paid ?? 0),
-                paidAmount: Number(r.advance_paid ?? 0),
-                remainingBalance: Number(r.remaining_balance ?? 0),
-                paymentMode: r.payment_mode || 'TO-PAY',
-                paymentStatus: (r.remaining_balance === 0 && (r.freight_amount || r.total_freight)) ? 'PAID' : (r.payment_status || r.payment_mode || 'PENDING'),
-                status: r.status || 'Booked',
-                shipmentStatus: (r.status || 'BOOKED').toUpperCase(),
-                vehicleNumber: r.vehicle_number || 'Pending',
-                driverName: r.driver_name || 'Pending',
-                createdAt: r.created_at || new Date().toISOString(),
+                manualBiltyNumber: r.manual_bilty_number || r.bilty_number,
+                trackingId: meta.trackingId || r.bilty_number || r.id,
+                date: r.booking_date || meta.bookingDate || r.created_at || new Date().toISOString(),
+                bookingDate: r.booking_date || meta.bookingDate || r.created_at || new Date().toISOString(),
+                senderName: r.sender_name || meta.senderName || 'Walk-in Shipper',
+                senderPhone: r.sender_phone || meta.senderPhone || '',
+                receiverName: r.receiver_name || meta.receiverName || 'Consignee',
+                receiverPhone: r.receiver_phone || meta.receiverPhone || '',
+                origin: r.origin_station || meta.origin || 'Karachi',
+                destination: r.destination_station || meta.destination || 'Lahore',
+                packageDetails: meta.packageDetails || meta.itemDescription || cargoSummary.summary || r.item_description || 'General Cargo',
+                itemDescription: meta.itemDescription || meta.packageDetails || cargoSummary.summary || r.item_description || 'General Cargo',
+                quantity: totalPkgs,
+                packagesCount: totalPkgs,
+                weight: weightVal,
+                actualWeight: weightVal,
+                chargedWeight: Number(r.charged_weight ?? meta.chargedWeight ?? weightVal) || weightVal,
+                cbm: Number(meta.cbm ?? cargoSummary.totalCbm ?? 0),
+                freight: freightBaseVal,
+                freightAmount: freightBaseVal,
+                totalFreight: grandTotalVal,
+                totalAmount: grandTotalVal,
+                advancePaid: paidVal,
+                paidAmount: paidVal,
+                remainingBalance: remVal,
+                paymentMode: r.payment_mode || meta.paymentMode || 'TO-PAY',
+                paymentStatus: (remVal <= 0 && grandTotalVal > 0) ? 'PAID' : (r.payment_status || meta.paymentStatus || r.payment_mode || 'PENDING'),
+                status: r.status || meta.status || 'Booked',
+                shipmentStatus: (r.status || meta.shipmentStatus || 'BOOKED').toUpperCase(),
+                vehicleNumber: meta.vehicleNumber || r.vehicle_number || 'Pending',
+                driverName: meta.driverName || r.driver_name || 'Pending',
+                createdAt: r.created_at || meta.createdAt || new Date().toISOString(),
               });
               existingIds.add(bId);
               if (bNo) existingIds.add(bNo);
@@ -291,10 +317,55 @@ export async function GET(request: Request) {
       }
     }
 
-    // Filter out any mock/dummy records
-    consignments = (consignments || []).filter(
-      (b: any) => b && !String(b.id || '').startsWith('bilty-demo-')
-    );
+    // Merge extended metadata onto Prisma/Central items too + apply status/search filter uniformly
+    consignments = (consignments || [])
+      .map((b: any) => {
+        const meta = findMetaRecord(biltyMetaMap, b.id, b.biltyNumber);
+        return meta && Object.keys(meta).length > 0 ? { ...b, ...meta } : b;
+      })
+      .filter((b: any) => {
+        if (!b || String(b.id || '').startsWith('bilty-demo-')) return false;
+        const st = String(b.shipmentStatus || b.status || '').toUpperCase();
+        if (status) {
+          if (st !== status.toUpperCase()) return false;
+        } else if (st === 'DELETED') {
+          return false;
+        }
+        if (customerId) {
+          if (b.customerId !== customerId && b.senderId !== customerId && b.receiverId !== customerId) {
+            return false;
+          }
+        }
+        if (search) {
+          const q = search.toLowerCase();
+          const hay = [
+            b.biltyNumber,
+            b.manualBiltyNumber,
+            b.senderName,
+            b.receiverName,
+            b.origin,
+            b.destination,
+            b.poNumber,
+            b.blNumber,
+            b.lcNumber,
+            b.vehicleNumber,
+            b.driverName,
+            b.itemDescription,
+            b.packageDetails,
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+    consignments.sort((a: any, b: any) => {
+      const da = new Date(a.bookingDate || a.date || a.createdAt || 0).getTime();
+      const db = new Date(b.bookingDate || b.date || b.createdAt || 0).getTime();
+      return db - da;
+    });
 
     return NextResponse.json({ success: true, data: consignments });
   } catch (error: any) {
@@ -308,11 +379,20 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
+    const auth = await validateAdminPermission(request, 'bilty_create');
     if (auth.errorResponse) return auth.errorResponse;
     const { session } = auth;
 
     const body = await request.json();
+
+    // Idempotency protection: prevent duplicate bookings on double-submit or retry
+    if (body.idempotencyKey) {
+      const idem = await checkAndMarkIdempotencyKey(body.idempotencyKey);
+      if (idem.alreadyProcessed && idem.cachedResult) {
+        return NextResponse.json({ success: true, data: idem.cachedResult, deduplicated: true });
+      }
+    }
+
     const {
       customerId,
       senderId,
@@ -323,9 +403,9 @@ export async function POST(request: Request) {
       receiverName,
       receiverPhone,
       receiverAddress,
-      origin = 'Lahore',
-      destination = 'Karachi',
-      warehouse = 'LAHORE',
+      origin = 'Karachi',
+      destination = 'Lahore',
+      warehouse = 'KARACHI',
       vehicleId,
       vehicleNumber,
       driverId,
@@ -353,32 +433,41 @@ export async function POST(request: Request) {
       return NextResponse.json({ success: false, error: 'Origin and Destination stations are required' }, { status: 400 });
     }
 
-    const freightNum = parseFloat(freight) || 0;
-    const addlNum = parseFloat(additionalCharges) || 0;
-    const discNum = parseFloat(discount) || 0;
-    const paidNum = parseFloat(paidAmount) || 0;
+    const financials = calculateConsignmentFinancials({
+      freight: body.freightAmount ?? freight,
+      additionalChargesBreakdown: body.additionalChargesBreakdown,
+      additionalCharges,
+      labourCharges: body.labourCharges,
+      godownCharges: body.godownCharges ?? body.godownStorage,
+      otherCharges: body.otherCharges,
+      discount,
+      salesTaxRate: body.salesTaxRate,
+      incomeTaxRate: body.incomeTaxRate,
+      paidAmount,
+    });
 
-    if (freightNum < 0) {
-      return NextResponse.json({ success: false, error: 'Freight amount cannot be negative' }, { status: 400 });
-    }
-
-    const totalAmount = Math.max(0, freightNum + addlNum - discNum);
-    const remainingBalance = Math.max(0, totalAmount - paidNum);
+    const freightNum = financials.baseFreight;
+    const addlNum = financials.additionalChargesTotal;
+    const discNum = financials.discount;
+    const paidNum = financials.paidAmount;
+    const totalAmount = financials.grandTotal;
+    const remainingBalance = financials.remainingBalance;
     const paymentStatus = remainingBalance <= 0 ? 'PAID' : paidNum > 0 ? 'PARTIAL' : 'PENDING';
 
-    // Validate unique Bilty Number
-    let biltyNumber = body.biltyNumber ? String(body.biltyNumber).trim() : '';
-    if (biltyNumber) {
+    // Validate or generate sequential numeric Bilty Number
+    const requestedBiltyNo = body.biltyNumber ? String(body.biltyNumber).trim() : '';
+    let biltyNumber =
+      requestedBiltyNo && requestedBiltyNo.toUpperCase() !== 'AUTO'
+        ? requestedBiltyNo
+        : await generateBiltyNumber();
+
+    if (requestedBiltyNo && requestedBiltyNo.toUpperCase() !== 'AUTO') {
       try {
         const exists = await prisma.consignment.findUnique({ where: { biltyNumber } });
         if (exists) {
-          return NextResponse.json({ success: false, error: `Bilty Number "${biltyNumber}" is already in use. Please enter a unique Bilty Number.` }, { status: 400 });
+          return NextResponse.json({ success: false, error: `Bilty Number "${biltyNumber}" is already in use.` }, { status: 400 });
         }
-      } catch (err) {
-        // Safe fallback if DB is temporarily unreachable
-      }
-    } else {
-      biltyNumber = await generateBiltyNumber(warehouse);
+      } catch {}
     }
 
     // Validate unique Tracking ID
@@ -389,9 +478,7 @@ export async function POST(request: Request) {
         if (exists) {
           return NextResponse.json({ success: false, error: `Tracking ID "${trackingId}" is already in use. Please choose another.` }, { status: 400 });
         }
-      } catch (err) {
-        // Safe fallback if DB is temporarily unreachable
-      }
+      } catch {}
     } else {
       trackingId = await generateTrackingId();
     }
@@ -717,18 +804,40 @@ export async function POST(request: Request) {
     };
   }
 
-  // Ensure all cargo particulars, additional charges breakdown, photos and tax rates are present on the consignment object before notification, email and central store
+  const targetId =
+    consignment.id && isValidUUID(consignment.id)
+      ? consignment.id
+      : body.id && isValidUUID(body.id)
+      ? body.id
+      : generateUUID();
+  const targetBiltyNum = consignment.biltyNumber || biltyNumber;
+  const cargoFormatted = formatActualCargoItems({ ...consignment, items: body.items || consignment.items || [] });
+
+  // Authoritative consignment object carrying all extended logistics & tax metadata
   consignment = {
     ...consignment,
+    id: targetId,
+    biltyNumber: targetBiltyNum,
+    manualBiltyNumber: body.manualBiltyNumber || consignment.manualBiltyNumber || targetBiltyNum,
+    poNumber: body.poNumber || consignment.poNumber || '',
+    blNumber: body.blNumber || consignment.blNumber || '',
+    lcNumber: body.lcNumber || consignment.lcNumber || '',
     bookingDate: body.bookingDate || consignment.bookingDate || (consignment.date ? String(consignment.date).slice(0, 10) : new Date().toISOString().split("T")[0]),
-    itemDescription: body.itemDescription || consignment.itemDescription || consignment.packageDetails || 'General Merchandise Goods',
-    packageDetails: body.itemDescription || consignment.packageDetails || 'General Merchandise Goods',
+    deliveryAddress: body.deliveryAddress || consignment.deliveryAddress || '',
+    loadingPoints: Array.isArray(body.loadingPoints) ? body.loadingPoints.filter(Boolean) : (consignment.loadingPoints || []),
+    unloadingPoints: Array.isArray(body.unloadingPoints) ? body.unloadingPoints.filter(Boolean) : (consignment.unloadingPoints || []),
+    itemDescription: body.itemDescription || cargoFormatted.summary || consignment.itemDescription || consignment.packageDetails || 'General Merchandise Goods',
+    packageDetails: body.itemDescription || cargoFormatted.summary || consignment.packageDetails || 'General Merchandise Goods',
     packagingType: body.packagingType || consignment.packagingType || 'Standard',
-    packagesCount: parseInt(body.packagesCount || consignment.packagesCount || consignment.quantity) || 1,
-    quantity: parseInt(body.packagesCount || consignment.quantity) || 1,
-    weight: (body.weight !== undefined && body.weight !== null) ? parseFloat(body.weight) : (consignment.weight || null),
+    packagesCount: parseInt(body.packagesCount || consignment.packagesCount || consignment.quantity) || cargoFormatted.totalPackages || 1,
+    quantity: parseInt(body.packagesCount || consignment.quantity) || cargoFormatted.totalPackages || 1,
+    weight: (body.weight !== undefined && body.weight !== null) ? parseFloat(body.weight) : (consignment.weight ?? cargoFormatted.totalWeight ?? 0),
+    actualWeight: (body.weight !== undefined && body.weight !== null) ? parseFloat(body.weight) : (consignment.weight ?? cargoFormatted.totalWeight ?? 0),
+    chargedWeight: (body.chargedWeight !== undefined && body.chargedWeight !== null) ? parseFloat(body.chargedWeight) : ((body.weight !== undefined && body.weight !== null) ? parseFloat(body.weight) : (consignment.weight ?? 0)),
+    cbm: body.cbm !== undefined ? parseFloat(body.cbm) || 0 : (consignment.cbm ?? cargoFormatted.totalCbm ?? 0),
     cpm: (body.cpm !== undefined && body.cpm !== null) ? parseFloat(body.cpm) : (consignment.cpm || null),
-    freightAmount: consignment.freightAmount !== undefined ? consignment.freightAmount : (consignment.freight !== undefined ? consignment.freight : freightNum),
+    freight: financials.baseFreight,
+    freightAmount: financials.baseFreight,
     additionalChargesBreakdown: body.additionalChargesBreakdown || consignment.additionalChargesBreakdown || {
       labour: body.labourCharges || 0,
       lifterCrane: 0,
@@ -737,36 +846,51 @@ export async function POST(request: Request) {
       godownStorage: body.godownStorage || body.storageCharges || 0,
       other: body.otherCharges || 0,
     },
-    labourCharges: body.additionalChargesBreakdown?.labour !== undefined
-      ? parseFloat(body.additionalChargesBreakdown.labour) || 0
-      : (body.labourCharges !== undefined ? parseFloat(body.labourCharges) || 0 : (consignment.labourCharges || 0)),
-    godownCharges: body.additionalChargesBreakdown?.godownStorage !== undefined
-      ? parseFloat(body.additionalChargesBreakdown.godownStorage) || 0
-      : (body.godownStorage !== undefined ? parseFloat(body.godownStorage) || 0 : (consignment.godownCharges || 0)),
+    labourCharges: financials.labourCharges,
+    godownCharges: financials.godownCharges,
     pickupCharges: body.additionalChargesBreakdown?.pickupLocal !== undefined
       ? parseFloat(body.additionalChargesBreakdown.pickupLocal) || 0
       : (body.pickupCharges || 0),
     deliveryCharges: body.additionalChargesBreakdown?.deliveryLocal !== undefined
       ? parseFloat(body.additionalChargesBreakdown.deliveryLocal) || 0
       : (body.deliveryCharges || 0),
-    otherCharges: body.additionalChargesBreakdown?.other !== undefined
-      ? parseFloat(body.additionalChargesBreakdown.other) || 0
-      : (body.otherCharges !== undefined ? parseFloat(body.otherCharges) || 0 : (consignment.otherCharges || 0)),
-    additionalCharges: addlNum,
-    salesTaxRate: body.salesTaxRate !== undefined ? Number(body.salesTaxRate) : (consignment.salesTaxRate || 15),
-    incomeTaxRate: body.incomeTaxRate !== undefined ? Number(body.incomeTaxRate) : (consignment.incomeTaxRate || 6),
-    salesTaxAmount: body.salesTaxAmount !== undefined ? Number(body.salesTaxAmount) : (consignment.salesTaxAmount || 0),
-    incomeTaxAmount: body.incomeTaxAmount !== undefined ? Number(body.incomeTaxAmount) : (consignment.incomeTaxAmount || 0),
+    otherCharges: financials.otherCharges,
+    additionalCharges: financials.additionalChargesTotal,
+    discount: financials.discount,
+    subTotal: financials.subTotal,
+    salesTaxRate: financials.salesTaxRate,
+    salesTaxAmount: financials.salesTaxAmount,
+    incomeTaxRate: financials.incomeTaxRate,
+    incomeTaxAmount: financials.incomeTaxAmount,
+    taxAuthority: body.taxAuthority || consignment.taxAuthority || 'PRA',
+    billTo: body.billTo || consignment.billTo || 'Sender',
+    totalAmount: financials.grandTotal,
+    totalFreight: financials.grandTotal,
+    paidAmount: financials.paidAmount,
+    remainingBalance: financials.remainingBalance,
+    paymentStatus,
     paymentMode: body.paymentMode || consignment.paymentMode || (consignment.paymentStatus === 'PAID' ? 'PAID' : consignment.paymentStatus === 'TO_BE_BILLED' ? 'BILLED' : 'TO-PAY'),
     status: consignment.status || 'Booked',
-    items: body.items || consignment.items || [],
+    items: Array.isArray(body.items) ? body.items : (consignment.items || []),
     cargoPhoto: body.cargoPhoto || consignment.cargoPhoto || null,
     biltyPhoto: body.biltyPhoto || consignment.biltyPhoto || null,
     weightSlipPhoto: body.weightSlipPhoto || consignment.weightSlipPhoto || null,
     photos: body.photos || consignment.photos || [],
   };
 
-    // 1. Generate real persistent Notification in SQLite
+    // Persist extended bilty metadata in Supabase system_settings.bilty_meta_v1
+    try {
+      const metaMap = await readCloudSetting<Record<string, any>>(SETTING_KEYS.BILTY_META, {});
+      metaMap[targetId] = {
+        ...consignment,
+        updatedAt: new Date().toISOString(),
+      };
+      await writeCloudSetting(SETTING_KEYS.BILTY_META, metaMap);
+    } catch (metaErr) {
+      console.warn('[bilty_meta_v1] write notice:', metaErr);
+    }
+
+    // 1. Generate real persistent Notification
     createSystemNotification({
       type: 'BILTY',
       title: `New Bilty Created: #${consignment.biltyNumber}`,
@@ -820,32 +944,29 @@ export async function POST(request: Request) {
 
     if (isSupabaseConfigured) {
       try {
-        const targetBiltyNum = consignment.biltyNumber || biltyNumber;
-        const targetId = (consignment.id && isValidUUID(consignment.id)) ? consignment.id : (body.id && isValidUUID(body.id)) ? body.id : generateUUID();
-
         const biltyPayload: Record<string, any> = {
           bilty_number: targetBiltyNum,
-          manual_bilty_number: consignment.manualBiltyNumber || body.manualBiltyNumber || targetBiltyNum,
+          manual_bilty_number: consignment.manualBiltyNumber || targetBiltyNum,
           sender_name: (consignment.senderName || 'Walk-in Shipper').trim(),
           sender_phone: consignment.senderPhone || body.senderPhone || null,
           receiver_name: (consignment.receiverName || 'Consignee').trim(),
           receiver_phone: consignment.receiverPhone || body.receiverPhone || null,
           origin_station: (consignment.origin || 'Karachi').trim(),
           destination_station: (consignment.destination || 'Lahore').trim(),
-          total_packages: Number(consignment.packagesCount || consignment.quantity || body.packagesCount || body.quantity) || 1,
-          actual_weight: Number(consignment.weight || body.weight) || 0,
-          charged_weight: Number(consignment.weight || body.weight) || 0,
-          freight_amount: Number(consignment.totalAmount || consignment.freightAmount || consignment.freight) || 0,
+          total_packages: Number(consignment.packagesCount || consignment.quantity) || 1,
+          actual_weight: Number(consignment.weight) || 0,
+          charged_weight: Number(consignment.chargedWeight ?? consignment.weight) || 0,
+          freight_amount: Number(consignment.totalAmount || consignment.freightAmount) || 0,
           advance_paid: Number(consignment.paidAmount) || 0,
-          remaining_balance: Math.max(0, (Number(consignment.totalAmount || consignment.freightAmount || consignment.freight) || 0) - (Number(consignment.paidAmount) || 0)),
+          remaining_balance: Number(consignment.remainingBalance) || 0,
           status: consignment.shipmentStatus || 'Booked',
           payment_mode: consignment.paymentMode || 'TO-PAY',
-          booking_date: consignment.bookingDate || (consignment.date ? String(consignment.date).slice(0, 10) : new Date().toISOString().split("T")[0]),
+          booking_date: consignment.bookingDate || new Date().toISOString().split("T")[0],
+          customer_id: isValidUUID(consignment.customerId) ? consignment.customerId : null,
         };
 
-        // Check if bilty already exists in Supabase by the exact client ID (idempotent submission)
         let existingBilty: any = null;
-        if (targetId) {
+        if (targetId && isValidUUID(targetId)) {
           const { data: byId } = await supabase
             .from('bilties')
             .select('id, bilty_number, sender_name, created_at')
@@ -854,7 +975,6 @@ export async function POST(request: Request) {
           if (byId) existingBilty = byId;
         }
 
-        // If not found by ID, check if a bilty with the same bilty_number was just created for the same consignment
         if (!existingBilty && targetBiltyNum) {
           const { data: byNum } = await supabase
             .from('bilties')
@@ -863,8 +983,6 @@ export async function POST(request: Request) {
             .maybeSingle();
 
           if (byNum) {
-            // Verify this is demonstrably the same logical consignment before updating:
-            // either same sender name or created in the last 15 minutes (double-write window)
             const isSameSender = byNum.sender_name?.trim().toLowerCase() === biltyPayload.sender_name?.trim().toLowerCase();
             const createdAtMs = byNum.created_at ? new Date(byNum.created_at).getTime() : 0;
             const isRecent = createdAtMs > 0 && (Date.now() - createdAtMs < 15 * 60 * 1000);
@@ -872,8 +990,6 @@ export async function POST(request: Request) {
             if (isSameSender || isRecent) {
               existingBilty = byNum;
             } else {
-              // Bilty number collision with an unrelated historical bilty! Do NOT overwrite existing business record!
-              console.warn(`[Bilty Safety] Bilty #${targetBiltyNum} already belongs to an existing record (${byNum.id}). Preserving original record.`);
               return NextResponse.json({
                 success: false,
                 error: `Bilty number "${targetBiltyNum}" is already registered to another consignment. Please specify a unique bilty number.`
@@ -896,6 +1012,10 @@ export async function POST(request: Request) {
       }
     }
 
+    if (body.idempotencyKey) {
+      await recordIdempotencyResult(body.idempotencyKey, consignment);
+    }
+
     return NextResponse.json({ success: true, data: consignment });
   } catch (error: any) {
     console.error('Error creating consignment:', error);
@@ -911,9 +1031,18 @@ export async function POST(request: Request) {
 
 export async function PUT(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
+    const auth = await validateAdminSession(request);
     if (auth.errorResponse) return auth.errorResponse;
     const { session } = auth;
+    if (
+      !hasPermission(session, 'bilty_edit') &&
+      !hasPermission(session, 'delivery') &&
+      !hasPermission(session, 'challan') &&
+      !hasPermission(session, 'arrivals') &&
+      !hasPermission(session, 'tracking')
+    ) {
+      return NextResponse.json({ success: false, error: 'Forbidden: Missing permission to update consignment' }, { status: 403 });
+    }
 
     const body = await request.json();
     const { id, shipmentStatus, location, statusNote, paidAmount, ...rest } = body;
@@ -922,13 +1051,111 @@ export async function PUT(request: Request) {
       return NextResponse.json({ success: false, error: 'Consignment ID is required' }, { status: 400 });
     }
 
-    const current = await prisma.consignment.findUnique({
-      where: { id },
-      include: { trackingEvents: true },
-    });
+    let current: any = null;
+    try {
+      current = await prisma.consignment.findUnique({
+        where: { id },
+        include: { trackingEvents: true },
+      });
+    } catch {}
 
+    // If not in SQLite/Prisma, update authoritative Supabase bilties + bilty_meta_v1 directly!
     if (!current) {
-      return NextResponse.json({ success: false, error: 'Consignment not found' }, { status: 404 });
+      const biltyMetaMap = await readCloudSetting<Record<string, any>>(SETTING_KEYS.BILTY_META, {});
+      const existingMeta = findMetaRecord(biltyMetaMap, id, rest.biltyNumber);
+      const metaKey = existingMeta?.id || id;
+
+      const calc =
+        rest.freight !== undefined || rest.freightAmount !== undefined
+          ? calculateConsignmentFinancials({
+              freight: rest.freightAmount ?? rest.freight ?? existingMeta.freightAmount ?? 0,
+              additionalChargesBreakdown: rest.additionalChargesBreakdown ?? existingMeta.additionalChargesBreakdown,
+              additionalCharges: rest.additionalCharges ?? existingMeta.additionalCharges,
+              labourCharges: rest.labourCharges ?? existingMeta.labourCharges,
+              godownCharges: rest.godownCharges ?? rest.godownStorage ?? existingMeta.godownCharges,
+              otherCharges: rest.otherCharges ?? existingMeta.otherCharges,
+              discount: rest.discount ?? existingMeta.discount,
+              salesTaxRate: rest.salesTaxRate ?? existingMeta.salesTaxRate,
+              incomeTaxRate: rest.incomeTaxRate ?? existingMeta.incomeTaxRate,
+              paidAmount: paidAmount ?? existingMeta.paidAmount ?? 0,
+            })
+          : null;
+
+      const nextStatus = shipmentStatus || rest.status || existingMeta.shipmentStatus || 'BOOKED';
+      const newEvent =
+        shipmentStatus || location || statusNote
+          ? {
+              id: `te-${Date.now()}`,
+              status: nextStatus,
+              location: location || rest.destination || existingMeta.destination || 'Hub',
+              notes: statusNote || `Status updated to ${String(nextStatus).replace(/_/g, ' ')}`,
+              timestamp: new Date().toISOString(),
+            }
+          : null;
+
+      const existingEvents = Array.isArray(existingMeta.trackingEvents) ? existingMeta.trackingEvents : [];
+      const mergedCloud: Record<string, any> = {
+        ...existingMeta,
+        ...rest,
+        id: metaKey,
+        shipmentStatus: nextStatus,
+        status: nextStatus,
+        ...(paidAmount !== undefined ? { paidAmount: Number(paidAmount) || 0 } : {}),
+        ...(calc
+          ? {
+              freightAmount: calc.baseFreight,
+              additionalCharges: calc.additionalChargesTotal,
+              discount: calc.discount,
+              subTotal: calc.subTotal,
+              salesTaxRate: calc.salesTaxRate,
+              salesTaxAmount: calc.salesTaxAmount,
+              incomeTaxRate: calc.incomeTaxRate,
+              incomeTaxAmount: calc.incomeTaxAmount,
+              totalAmount: calc.grandTotal,
+              paidAmount: calc.paidAmount,
+              remainingBalance: calc.remainingBalance,
+            }
+          : {}),
+        ...(newEvent ? { trackingEvents: [newEvent, ...existingEvents] } : {}),
+        updatedAt: new Date().toISOString(),
+      };
+
+      biltyMetaMap[metaKey] = mergedCloud;
+      await writeCloudSetting(SETTING_KEYS.BILTY_META, biltyMetaMap);
+
+      if (isSupabaseConfigured) {
+        try {
+          const sbPatch: Record<string, any> = {
+            status: nextStatus,
+            updated_at: new Date().toISOString(),
+          };
+          if (rest.senderName) sbPatch.sender_name = rest.senderName;
+          if (rest.receiverName) sbPatch.receiver_name = rest.receiverName;
+          if (rest.origin) sbPatch.origin_station = rest.origin;
+          if (rest.destination) sbPatch.destination_station = rest.destination;
+          if (rest.packagesCount || rest.quantity) sbPatch.total_packages = Number(rest.packagesCount || rest.quantity) || 1;
+          if (rest.weight !== undefined) {
+            sbPatch.actual_weight = Number(rest.weight) || 0;
+            sbPatch.charged_weight = Number(rest.chargedWeight ?? rest.weight) || 0;
+          }
+          if (calc) {
+            sbPatch.freight_amount = calc.grandTotal;
+            sbPatch.advance_paid = calc.paidAmount;
+            sbPatch.remaining_balance = calc.remainingBalance;
+          } else if (paidAmount !== undefined) {
+            sbPatch.advance_paid = Number(paidAmount) || 0;
+          }
+          if (rest.paymentMode) sbPatch.payment_mode = rest.paymentMode;
+
+          const matchExpr = isValidUUID(id) ? `id.eq.${id},bilty_number.eq.${id}` : `bilty_number.eq.${id}`;
+          await supabase.from('bilties').update(sbPatch).or(matchExpr);
+        } catch (sbErr) {
+          console.warn('Supabase cloud PUT bilty warning:', sbErr);
+        }
+      }
+
+      saveCentralRecord('bilties', mergedCloud);
+      return NextResponse.json({ success: true, data: mergedCloud });
     }
 
     const updateData: any = {};
@@ -1234,7 +1461,7 @@ export async function PUT(request: Request) {
 
 export async function DELETE(request: Request) {
   try {
-    const auth = await validateAdminSession(request, ['SUPER_ADMIN', 'ADMIN', 'STAFF']);
+    const auth = await validateAdminPermission(request, 'allow_delete');
     if (auth.errorResponse) return auth.errorResponse;
     const { session } = auth;
 
@@ -1258,15 +1485,18 @@ export async function DELETE(request: Request) {
 
     deleteCentralRecord('bilties', id);
 
-    // Direct Supabase hard deletion
+    // Soft deletion in Supabase (preserves accounting & trash audit trail)
     if (isSupabaseConfigured) {
       try {
+        const matchExpr = isValidUUID(id)
+          ? `id.eq.${id},bilty_number.eq.${id}`
+          : `bilty_number.eq.${id}`;
         await supabase
           .from('bilties')
-          .delete()
-          .or(`id.eq.${id},bilty_number.eq.${id}`);
+          .update({ is_deleted: true, deleted_at: new Date().toISOString(), status: 'DELETED' })
+          .or(matchExpr);
       } catch (sbErr) {
-        console.warn('Supabase bilty hard delete error in API:', sbErr);
+        console.warn('Supabase bilty soft delete error in API:', sbErr);
       }
     }
 

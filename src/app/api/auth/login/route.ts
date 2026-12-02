@@ -3,6 +3,8 @@ import prisma from '@/lib/prisma';
 import { comparePassword, createToken, hashPassword, setAuthCookie } from '@/lib/auth';
 import { getCentralCollection } from '@/lib/server-store';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { readCloudSetting, SETTING_KEYS } from '@/lib/cloud-meta';
+import { resolveEffectivePermissions } from '@/lib/permissions';
 
 export const dynamic = 'force-dynamic';
 
@@ -69,14 +71,43 @@ export async function POST(request: Request) {
             const adminId = sbAdmin.id || 'admin-1';
             const adminEmail = sbAdmin.email || 'spd@gmail.com';
             const adminName = sbAdmin.full_name || sbAdmin.name || 'System Admin';
-            const adminRole = sbAdmin.role || 'SUPER_ADMIN';
+            const isPrimaryAdmin =
+              adminId === 'a42a888d-75d5-43e9-8d80-f42587510bc5' ||
+              adminEmail.toLowerCase() === 'spd@gmail.com';
 
-            // Create cryptographically signed JWT token with actual user data
+            let resolvedRole = isPrimaryAdmin ? 'SUPER_ADMIN' : (sbAdmin.role || 'ADMIN');
+            let customPermissions: string[] | undefined;
+
+            try {
+              const usersMeta = await readCloudSetting<Record<string, any>>(SETTING_KEYS.USERS_METADATA, {});
+              const meta = usersMeta[adminId] || usersMeta[adminEmail.toLowerCase()];
+              if (meta) {
+                if (meta.status && ['INACTIVE', 'SUSPENDED', 'DELETED'].includes(String(meta.status).toUpperCase())) {
+                  return NextResponse.json(
+                    { success: false, error: 'Your employee account has been deactivated by Administrator.' },
+                    { status: 403 }
+                  );
+                }
+                if (!isPrimaryAdmin && meta.role) {
+                  resolvedRole = meta.role;
+                }
+                if (Array.isArray(meta.permissions)) {
+                  customPermissions = meta.permissions;
+                }
+              }
+            } catch {}
+
+            const effectivePermissions = Array.from(
+              resolveEffectivePermissions(resolvedRole, customPermissions)
+            );
+
+            // Create cryptographically signed JWT token with actual user data & permissions
             const token = await createToken({
               userId: adminId,
               email: adminEmail,
               name: adminName,
-              role: adminRole,
+              role: resolvedRole,
+              permissions: effectivePermissions,
             });
 
             const adminData = {
@@ -84,7 +115,8 @@ export async function POST(request: Request) {
               id: adminId,
               email: adminEmail,
               name: adminName,
-              role: adminRole,
+              role: resolvedRole,
+              permissions: effectivePermissions,
               redirectUrl: '/admin',
             };
 
@@ -96,6 +128,7 @@ export async function POST(request: Request) {
                 email: adminData.email,
                 name: adminData.name,
                 role: adminData.role,
+                permissions: adminData.permissions,
               },
               data: adminData,
             });

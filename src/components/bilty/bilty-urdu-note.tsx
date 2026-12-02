@@ -238,14 +238,14 @@ export function BiltyUrduNote({
               <span className="text-[9px] font-mono text-slate-500 font-bold">FROM: {bilty.origin || "Karachi"}</span>
             </div>
             <p className="font-black text-xs text-slate-950">{bilty.senderName || "Walk-in Shipper"}</p>
-            {bilty.senderPhone && (
-              <p className="text-[10px] text-slate-700 font-mono">
-                <span className="font-semibold text-slate-500">Phone:</span> {bilty.senderPhone}
-              </p>
-            )}
             {bilty.senderAddress && (
               <p className="text-[9.5px] text-slate-600 leading-snug">
                 <span className="font-semibold text-slate-500">Address:</span> {bilty.senderAddress}
+              </p>
+            )}
+            {Array.isArray(bilty.loadingPoints) && bilty.loadingPoints.length > 0 && (
+              <p className="text-[9px] text-slate-700 leading-snug pt-0.5">
+                <span className="font-bold text-slate-900">Loading Points:</span> {bilty.loadingPoints.join(" • ")}
               </p>
             )}
           </div>
@@ -259,14 +259,19 @@ export function BiltyUrduNote({
               <span className="text-[9px] font-mono text-slate-500 font-bold">TO: {bilty.destination || "Lahore"}</span>
             </div>
             <p className="font-black text-xs text-slate-950">{bilty.receiverName || "Consignee"}</p>
-            {bilty.receiverPhone && (
-              <p className="text-[10px] text-slate-700 font-mono">
-                <span className="font-semibold text-slate-500">Phone:</span> {bilty.receiverPhone}
-              </p>
-            )}
             {bilty.receiverAddress && (
               <p className="text-[9.5px] text-slate-600 leading-snug">
                 <span className="font-semibold text-slate-500">Address:</span> {bilty.receiverAddress}
+              </p>
+            )}
+            {bilty.deliveryAddress && (
+              <p className="text-[9px] text-slate-800 leading-snug bg-white px-1.5 py-0.5 rounded border border-slate-200">
+                <span className="font-bold text-slate-900">Delivery Site:</span> {bilty.deliveryAddress}
+              </p>
+            )}
+            {Array.isArray(bilty.unloadingPoints) && bilty.unloadingPoints.length > 0 && (
+              <p className="text-[9px] text-slate-700 leading-snug pt-0.5">
+                <span className="font-bold text-slate-900">Unloading Points:</span> {bilty.unloadingPoints.join(" • ")}
               </p>
             )}
           </div>

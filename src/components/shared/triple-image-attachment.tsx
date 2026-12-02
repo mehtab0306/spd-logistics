@@ -4,6 +4,7 @@ import React, { useState, useRef } from "react";
 import { X, Eye, UploadCloud, Image as ImageIcon, Camera } from "lucide-react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { compressImageFile } from "@/lib/accounting-math";
 
 export interface BiltyAttachments {
   cargoPhoto?: string;
@@ -39,8 +40,9 @@ export function TripleImageAttachment({
     activeImages.push({ slot: "weightSlipPhoto", url: attachments.weightSlipPhoto, label: "Image 3" });
   }
 
-  const handleUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
 
     if (!file.type.startsWith("image/")) {
@@ -48,21 +50,18 @@ export function TripleImageAttachment({
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (uploadEvent) => {
-      const base64 = uploadEvent.target?.result as string;
-      if (base64) {
-        // Find first empty slot
+    try {
+      const compressedBase64 = await compressImageFile(file, 1024, 0.72);
+      if (compressedBase64) {
         const emptySlot = SLOTS.find((s) => !attachments[s]);
         if (emptySlot) {
           onChange({
             ...attachments,
-            [emptySlot]: base64,
+            [emptySlot]: compressedBase64,
           });
         } else if (activeImages.length < 3) {
-          // Fallback if re-packing
           const currentUrls = activeImages.map((i) => i.url);
-          currentUrls.push(base64);
+          currentUrls.push(compressedBase64);
           onChange({
             cargoPhoto: currentUrls[0] || "",
             biltyPhoto: currentUrls[1] || "",
@@ -70,9 +69,9 @@ export function TripleImageAttachment({
           });
         }
       }
-    };
-    reader.readAsDataURL(file);
-    e.target.value = "";
+    } catch {
+      alert("Failed to process image. Please try another photo.");
+    }
   };
 
   const handleRemove = (slot: keyof BiltyAttachments, e: React.MouseEvent) => {

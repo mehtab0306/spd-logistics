@@ -4,6 +4,8 @@ import { NextResponse } from 'next/server';
 import bcrypt from 'bcryptjs';
 import prisma from '@/lib/prisma';
 import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { ADMIN_EMPLOYEE_ROLES, PermissionKey, hasPermission } from '@/lib/permissions';
+import { readCloudSetting, SETTING_KEYS } from '@/lib/cloud-meta';
 
 const JWT_SECRET_STRING = process.env.JWT_SECRET || 'spd-logistics-default-secret';
 const JWT_SECRET = new TextEncoder().encode(JWT_SECRET_STRING);
@@ -15,6 +17,7 @@ export interface JWTPayload {
   email: string;
   name: string;
   role: string;
+  permissions?: string[];
   [key: string]: unknown;
 }
 
@@ -182,7 +185,7 @@ export type AdminSessionResult =
 
 export async function validateAdminSession(
   request?: Request,
-  allowedRoles: string[] = ['SUPER_ADMIN', 'ADMIN', 'STAFF']
+  allowedRoles: string[] = [...ADMIN_EMPLOYEE_ROLES]
 ): Promise<AdminSessionResult> {
   const session = await getCurrentUser(request);
 
@@ -215,10 +218,12 @@ export async function validateAdminSession(
 
   // Verify account exists in database and is active
   let isUserValid = false;
+  let resolvedRole = session.role;
+  let resolvedPermissions = Array.isArray(session.permissions) ? session.permissions : undefined;
 
   if (isSupabaseConfigured) {
     try {
-      if (['SUPER_ADMIN', 'ADMIN', 'STAFF'].includes(session.role)) {
+      if (ADMIN_EMPLOYEE_ROLES.includes(session.role as any)) {
         const { data: dbAdmin, error: sbErr } = await supabase
           .from('admin_users')
           .select('id, email')
@@ -228,6 +233,17 @@ export async function validateAdminSession(
 
         if (dbAdmin && !sbErr) {
           isUserValid = true;
+          try {
+            const usersMeta = await readCloudSetting<Record<string, any>>(SETTING_KEYS.USERS_METADATA, {});
+            const meta = usersMeta[dbAdmin.id] || usersMeta[String(dbAdmin.email || '').toLowerCase()];
+            if (meta) {
+              if (meta.status && ['INACTIVE', 'SUSPENDED', 'DELETED'].includes(String(meta.status).toUpperCase())) {
+                isUserValid = false;
+              }
+              if (meta.role) resolvedRole = meta.role;
+              if (Array.isArray(meta.permissions)) resolvedPermissions = meta.permissions;
+            }
+          } catch {}
         }
       } else if (session.role === 'CUSTOMER') {
         const { data: dbCust } = await supabase
@@ -274,7 +290,33 @@ export async function validateAdminSession(
     };
   }
 
-  return { session, user: session, authenticated: true, errorResponse: null };
+  const enrichedSession: JWTPayload = {
+    ...session,
+    role: resolvedRole,
+    permissions: resolvedPermissions,
+  };
+
+  return { session: enrichedSession, user: enrichedSession, authenticated: true, errorResponse: null };
+}
+
+export async function validateAdminPermission(
+  request: Request | undefined,
+  requiredPermission: PermissionKey
+): Promise<AdminSessionResult> {
+  const auth = await validateAdminSession(request);
+  if (!auth.authenticated) return auth;
+  if (!hasPermission(auth.session, requiredPermission)) {
+    return {
+      session: null,
+      user: null,
+      authenticated: false,
+      errorResponse: NextResponse.json(
+        { success: false, error: `Forbidden: Missing module permission (${requiredPermission})` },
+        { status: 403 }
+      ),
+    };
+  }
+  return auth;
 }
 
 /**
@@ -293,6 +335,12 @@ export function hasRole(
 export const ROLE_HIERARCHY: Record<string, number> = {
   SUPER_ADMIN: 100,
   ADMIN: 80,
+  BOOKING_OPERATOR: 60,
+  DISPATCH_MANAGER: 60,
+  ACCOUNTANT: 60,
+  DELIVERY_CLERK: 60,
+  FLEET_MANAGER: 60,
+  VIEW_ONLY: 50,
   STAFF: 60,
   DRIVER: 40,
   CUSTOMER: 20,

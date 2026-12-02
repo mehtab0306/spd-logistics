@@ -30,7 +30,18 @@ import {
   saveStoredDriver,
   mergeLocalWithApi,
 } from "@/lib/local-persistence";
-import { supabase, isSupabaseConfigured, safeUpsertDriver, generateUUID } from "@/lib/supabase";
+import { compressImageFile } from "@/lib/accounting-math";
+import { supabase, isSupabaseConfigured, generateUUID } from "@/lib/supabase";
+
+const LICENSE_OPTIONS = ["HTV", "LTV", "PSV", "Motorcar / Jeep", "Motorcycle"];
+const VEHICLE_TYPE_OPTIONS = [
+  "22-Wheeler Trailer",
+  "Container Carrier",
+  "10-Wheeler Truck",
+  "6-Wheeler Mazda",
+  "Open Body Truck",
+  "Pickup / Shehzore",
+];
 
 export default function NewDriverPage() {
   const router = useRouter();
@@ -42,6 +53,13 @@ export default function NewDriverPage() {
   const [formData, setFormData] = useState({
     name: "",
     designation: "Fleet Driver",
+    driverRank: "Senior Driver",
+    employmentType: "Permanent",
+    joiningDate: new Date().toISOString().slice(0, 10),
+    experienceYears: "",
+    licenseTypes: [] as string[],
+    customLicenseType: "",
+    drivenVehicleTypes: [] as string[],
     salary: "",
     salaryBasis: "Monthly Salary",
     phone: "",
@@ -50,6 +68,10 @@ export default function NewDriverPage() {
     cnic: "",
     licenseNumber: "",
     licenseExpiry: "",
+    cnicFrontPhoto: "",
+    cnicBackPhoto: "",
+    licenseFrontPhoto: "",
+    licenseBackPhoto: "",
     address: "",
     emergencyContact: "",
     assignedVehicleId: "",
@@ -119,14 +141,29 @@ export default function NewDriverPage() {
           if (publicUrlData?.publicUrl) {
             return publicUrlData.publicUrl;
           }
-        } else {
-          console.warn("Supabase driver avatar upload error:", uploadError);
         }
-      } catch (err) {
-        console.warn("Supabase driver avatar upload fallback:", err);
-      }
+      } catch {}
     }
-    return "";
+    try {
+      return await compressImageFile(file, 768, 0.72);
+    } catch {
+      return "";
+    }
+  };
+
+  const handleDocPhotoUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    field: "cnicFrontPhoto" | "cnicBackPhoto" | "licenseFrontPhoto" | "licenseBackPhoto"
+  ) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const compressed = await compressImageFile(file, 1024, 0.72);
+      if (compressed) {
+        setFormData((prev) => ({ ...prev, [field]: compressed }));
+      }
+    } catch {}
+    e.target.value = "";
   };
 
   const vehicleOptions: SearchableOption[] = vehicles.map((v) => ({
@@ -143,7 +180,6 @@ export default function NewDriverPage() {
     if (isSubmittingRef.current || submitting) return;
 
     if (!formData.name.trim()) {
-      console.log("[NewDriver] Validation warning: Driver name is missing");
       setFormError("Driver Full Name is required.");
       return;
     }
@@ -165,136 +201,52 @@ export default function NewDriverPage() {
       const cleanEmail = formData.email.trim() || null;
       const cleanCnic = formData.cnic.trim() || null;
       const cleanLicense = formData.licenseNumber.trim() || null;
-      const finalPassword = formData.password.trim() || "admin";
+      const finalPassword = formData.password.trim() || "driver123";
 
       const selectedVeh = vehicles.find((v) => String(v.id) === String(formData.assignedVehicleId));
       const finalVehicleNumber =
         formData.vehicleNumber?.trim() || selectedVeh?.vehicleNumber || selectedVeh?.registrationNumber || null;
 
-      const newDriverRecord = {
+      const combinedLicenseTypes = [
+        ...formData.licenseTypes,
+        ...(formData.customLicenseType.trim() ? [formData.customLicenseType.trim()] : []),
+      ];
+
+      const apiRes = await fetch("/api/admin/drivers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id: uniqueId,
+          ...formData,
+          licenseTypes: combinedLicenseTypes,
+          phone: cleanPhone,
+          email: cleanEmail,
+          password: finalPassword,
+          cnic: cleanCnic,
+          licenseNumber: cleanLicense,
+          vehicleNumber: finalVehicleNumber,
+          photo: photoUrl || null,
+        }),
+      });
+      const apiJson = await apiRes.json().catch(() => null);
+      if (!apiRes.ok || !apiJson?.success) {
+        throw new Error(apiJson?.error || "Database Save Failed: Could not register driver.");
+      }
+
+      const persisted = apiJson.data?.driver || {
         id: uniqueId,
-        name: formData.name.trim(),
-        designation: formData.designation || "Fleet Driver",
-        salary: formData.salary ? Number(formData.salary) : null,
-        salaryBasis: formData.salaryBasis || "Monthly Salary",
+        ...formData,
+        licenseTypes: combinedLicenseTypes,
         phone: cleanPhone,
-        email: cleanEmail,
-        loginPassword: finalPassword,
         cnic: cleanCnic,
         licenseNumber: cleanLicense,
-        licenseExpiry: formData.licenseExpiry || null,
-        address: formData.address.trim() || null,
-        emergencyContact: formData.emergencyContact.trim() || null,
-        assignedVehicleId: formData.assignedVehicleId || null,
         vehicleNumber: finalVehicleNumber,
-        status: formData.status || "AVAILABLE",
         photo: photoUrl || null,
-        notes: formData.notes.trim() || null,
-        isLocal: true,
-        user: {
-          id: `usr_${uniqueId}`,
-          email: cleanEmail || `driver.${cleanPhone || uniqueId.slice(-6)}@spdlogistics.com`,
-          name: formData.name.trim(),
-          role: "DRIVER",
-          status: "ACTIVE",
-          avatar: photoUrl || null,
-        },
-        vehicles: selectedVeh
-          ? [
-              {
-                id: selectedVeh.id,
-                vehicleNumber: finalVehicleNumber,
-                registrationNumber: finalVehicleNumber,
-                vehicleType: selectedVeh.vehicleType || selectedVeh.type || "Truck",
-              },
-            ]
-          : [],
-        consignments: [],
-        _count: { consignments: 0, challans: 0, tripLogs: 0 },
         createdAt: timestamp,
-        updatedAt: timestamp,
       };
+      saveStoredDriver(persisted);
 
-      // 1. Enforce Cloud Database Persistence
-      let savedSuccessfully = false;
-      let lastErrorMessage = "";
-
-      if (isSupabaseConfigured) {
-        const { success, data: sbData, error: sbErr } = await safeUpsertDriver({
-          name: newDriverRecord.name,
-          phone: newDriverRecord.phone || null,
-          cnic: newDriverRecord.cnic || null,
-          license_number: newDriverRecord.licenseNumber || null,
-          vehicle_number: newDriverRecord.vehicleNumber || null,
-          designation: newDriverRecord.designation,
-          salary: newDriverRecord.salary,
-          salary_basis: newDriverRecord.salaryBasis,
-          status: newDriverRecord.status || "Active",
-          avatar_url: photoUrl || null,
-        });
-
-        if (!success && sbErr) {
-          lastErrorMessage = `Supabase write failed: ${sbErr.message}`;
-        } else {
-          savedSuccessfully = true;
-          if (sbData?.id) {
-            newDriverRecord.id = sbData.id;
-          }
-          saveStoredDriver(newDriverRecord);
-        }
-
-        // Notify API in background with matching persistent ID
-        fetch("/api/admin/drivers", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            id: newDriverRecord.id,
-            ...formData,
-            phone: cleanPhone,
-            email: cleanEmail,
-            cnic: cleanCnic,
-            licenseNumber: cleanLicense,
-            vehicleNumber: finalVehicleNumber,
-            photo: photoUrl || null,
-          }),
-        }).catch(() => {});
-      } else {
-        try {
-          const apiRes = await fetch("/api/admin/drivers", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              id: newDriverRecord.id,
-              ...formData,
-              phone: cleanPhone,
-              email: cleanEmail,
-              password: finalPassword,
-              cnic: cleanCnic,
-              licenseNumber: cleanLicense,
-              vehicleNumber: finalVehicleNumber,
-              photo: photoUrl || null,
-            }),
-          });
-          const apiJson = await apiRes.json().catch(() => null);
-          if (apiRes.ok && apiJson?.success) {
-            savedSuccessfully = true;
-            saveStoredDriver(newDriverRecord);
-          } else {
-            lastErrorMessage = apiJson?.error || "Database setup incomplete. NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY must be added in Vercel Settings -> Environment Variables.";
-          }
-        } catch (apiErr: any) {
-          lastErrorMessage = apiErr?.message || "Cloud database disconnected.";
-        }
-      }
-
-      if (!savedSuccessfully) {
-        throw new Error(
-          lastErrorMessage ||
-          "Database Save Failed: Cloud database is not connected. Please add NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY in Vercel Settings."
-        );
-      }
-
-      setSuccessMessage(`Record created successfully! Driver ${newDriverRecord.name} registered.`);
+      setSuccessMessage(`Record created successfully! Driver ${formData.name} registered.`);
       setTimeout(() => {
         router.push(`/admin/drivers?highlight=${uniqueId}`);
       }, 900);
@@ -538,10 +490,10 @@ export default function NewDriverPage() {
           </div>
         </FormSectionCard>
 
-        {/* SECTION 3: LICENSE & EMERGENCY CONTACT */}
+        {/* SECTION 3: LICENSE, EXPERIENCE & DOCUMENTS */}
         <FormSectionCard
-          title="License & Emergency Contact"
-          description="Commercial driver license permits and next-of-kin contacts"
+          title="License, Rank, Experience & Document Scans"
+          description="Permits, vehicle class proficiency, seniority rank, joining date, and compressed ID/license photos"
           icon={FileText}
         >
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-5">
@@ -578,6 +530,175 @@ export default function NewDriverPage() {
                 className="rounded-xl h-10 text-xs"
               />
             </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-bold uppercase text-slate-700 dark:text-slate-300">
+                Driver Rank / Grade
+              </Label>
+              <select
+                value={formData.driverRank}
+                onChange={(e) => setFormData({ ...formData, driverRank: e.target.value })}
+                className="w-full h-10 px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold"
+              >
+                <option value="Senior Driver">Senior Driver</option>
+                <option value="Junior Driver">Junior Driver</option>
+                <option value="Helper / Cleaner">Helper / Cleaner</option>
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-bold uppercase text-slate-700 dark:text-slate-300">
+                Employment Classification
+              </Label>
+              <select
+                value={formData.employmentType}
+                onChange={(e) => setFormData({ ...formData, employmentType: e.target.value })}
+                className="w-full h-10 px-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs font-semibold"
+              >
+                <option value="Permanent">Permanent Staff</option>
+                <option value="New">New / Probation</option>
+                <option value="Contract">Trip / Contract Basis</option>
+              </select>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label className="text-xs font-bold uppercase text-slate-700 dark:text-slate-300">
+                Joining Date &amp; Experience (Yrs)
+              </Label>
+              <div className="flex items-center gap-2">
+                <Input
+                  type="date"
+                  value={formData.joiningDate}
+                  onChange={(e) => setFormData({ ...formData, joiningDate: e.target.value })}
+                  className="rounded-xl h-10 text-xs flex-1"
+                />
+                <Input
+                  type="number"
+                  min={0}
+                  max={50}
+                  placeholder="Yrs"
+                  value={formData.experienceYears}
+                  onChange={(e) => setFormData({ ...formData, experienceYears: e.target.value })}
+                  className="rounded-xl h-10 text-xs w-20"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* License Types */}
+          <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2">
+            <Label className="text-xs font-bold uppercase text-slate-700 dark:text-slate-300 block">
+              Held License Categories
+            </Label>
+            <div className="flex flex-wrap gap-2 items-center">
+              {LICENSE_OPTIONS.map((opt) => {
+                const checked = formData.licenseTypes.includes(opt);
+                return (
+                  <button
+                    key={opt}
+                    type="button"
+                    onClick={() =>
+                      setFormData((prev) => ({
+                        ...prev,
+                        licenseTypes: checked
+                          ? prev.licenseTypes.filter((x) => x !== opt)
+                          : [...prev.licenseTypes, opt],
+                      }))
+                    }
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors ${
+                      checked
+                        ? "bg-spd-blue text-white border-spd-blue"
+                        : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700"
+                    }`}
+                  >
+                    {opt}
+                  </button>
+                );
+              })}
+              <Input
+                value={formData.customLicenseType}
+                onChange={(e) => setFormData({ ...formData, customLicenseType: e.target.value })}
+                placeholder="Custom permit..."
+                className="rounded-xl h-8 text-xs w-44"
+              />
+            </div>
+          </div>
+
+          {/* Driven Vehicle Types */}
+          <div className="pt-3 space-y-2">
+            <Label className="text-xs font-bold uppercase text-slate-700 dark:text-slate-300 block">
+              Driven Vehicle Experience
+            </Label>
+            <div className="flex flex-wrap gap-2">
+              {VEHICLE_TYPE_OPTIONS.map((vType) => {
+                const active = formData.drivenVehicleTypes.includes(vType);
+                return (
+                  <button
+                    key={vType}
+                    type="button"
+                    onClick={() =>
+                      setFormData((prev) => ({
+                        ...prev,
+                        drivenVehicleTypes: active
+                          ? prev.drivenVehicleTypes.filter((x) => x !== vType)
+                          : [...prev.drivenVehicleTypes, vType],
+                      }))
+                    }
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors ${
+                      active
+                        ? "bg-emerald-600 text-white border-emerald-600"
+                        : "bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700"
+                    }`}
+                  >
+                    {vType}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Compressed Document Scans */}
+          <div className="pt-4 border-t border-slate-100 dark:border-slate-800 grid grid-cols-2 sm:grid-cols-4 gap-3">
+            {(
+              [
+                { key: "cnicFrontPhoto", label: "CNIC Front Pic" },
+                { key: "cnicBackPhoto", label: "CNIC Back Pic" },
+                { key: "licenseFrontPhoto", label: "License Front Pic" },
+                { key: "licenseBackPhoto", label: "License Back Pic" },
+              ] as const
+            ).map((doc) => {
+              const val = formData[doc.key];
+              return (
+                <div key={doc.key} className="p-2.5 rounded-xl border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 text-center space-y-1.5">
+                  <span className="text-[10px] font-bold uppercase text-slate-600 dark:text-slate-300 block">
+                    {doc.label}
+                  </span>
+                  {val ? (
+                    <div className="relative">
+                      <img src={val} alt={doc.label} className="h-16 w-full object-cover rounded-lg" />
+                      <button
+                        type="button"
+                        onClick={() => setFormData((prev) => ({ ...prev, [doc.key]: "" }))}
+                        className="absolute top-1 right-1 bg-red-600 text-white rounded-full w-4 h-4 text-[10px] font-bold"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ) : (
+                    <label className="cursor-pointer inline-flex items-center justify-center gap-1 text-[11px] font-bold text-spd-blue hover:underline py-3">
+                      <Camera className="w-3.5 h-3.5" />
+                      <span>Upload</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        className="hidden"
+                        onChange={(e) => handleDocPhotoUpload(e, doc.key)}
+                      />
+                    </label>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </FormSectionCard>
 

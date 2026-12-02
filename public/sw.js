@@ -1,7 +1,6 @@
 // SPD Logistics Service Worker — Offline Caching & PWA Engine
-const CACHE_NAME = "spd-logistics-v1";
+const CACHE_NAME = "spd-logistics-v2";
 const PRECACHE_ASSETS = [
-  "/",
   "/manifest.json",
   "/manifest.webmanifest",
   "/icons/icon-192x192.png",
@@ -40,7 +39,7 @@ self.addEventListener("activate", (event) => {
   );
 });
 
-// 3. Fetch event: Network-first for pages and API, Cache-first for static assets
+// 3. Fetch event: Network-first for public pages, never intercept /admin or /api
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
 
@@ -49,8 +48,19 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Bypass API calls to ensure live database data
-  if (url.pathname.startsWith("/api/")) {
+  // Bypass localhost and 127.0.0.1 so local preview is never broken by SW caching
+  if (url.hostname === "localhost" || url.hostname === "127.0.0.1") {
+    return;
+  }
+
+  // Bypass Next.js internal build chunks, CSS, API calls, and authenticated workspaces
+  if (
+    url.pathname.startsWith("/_next/") ||
+    url.pathname.startsWith("/api/") ||
+    url.pathname.startsWith("/admin") ||
+    url.pathname.startsWith("/customer") ||
+    url.pathname.startsWith("/driver")
+  ) {
     return;
   }
 
@@ -78,7 +88,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // HTML Page Navigation -> Network-first with cache fallback
+  // HTML Page Navigation (public marketing pages only) -> Network-first with cache fallback
   if (event.request.mode === "navigate") {
     event.respondWith(
       fetch(event.request)
@@ -92,8 +102,6 @@ self.addEventListener("fetch", (event) => {
         .catch(async () => {
           const cached = await caches.match(event.request);
           if (cached) return cached;
-          const rootCached = await caches.match("/");
-          if (rootCached) return rootCached;
           return new Response(
             `<!DOCTYPE html><html><head><title>SPD Logistics Offline</title><meta name="viewport" content="width=device-width, initial-scale=1"><style>body{font-family:sans-serif;background:#0B0F19;color:#fff;text-align:center;padding:40px;margin:0;}h1{color:#DC2626;font-size:2rem;}p{color:#94a3b8;}</style></head><body><h1>SPD Logistics</h1><p>You are currently offline. Please check your internet connection to access real-time tracking and dispatch.</p><p><a href="tel:03252024433" style="color:#25D366;font-weight:bold;text-decoration:none;">Call Dispatch: 0325 2024433</a></p></body></html>`,
             { headers: { "Content-Type": "text/html" } }

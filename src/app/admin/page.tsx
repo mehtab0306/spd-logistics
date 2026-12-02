@@ -255,18 +255,45 @@ export default function AdminDashboard() {
         if (orig.includes("karachi") || dest.includes("karachi") || wh.includes("karachi")) khi++;
       }
 
-      setConsignments(totalConsignments);
-      setPendingDeliveries(activeInTransit);
-      setDeliveredCount(delivered);
-      setCustomerCount(custCount);
-      setTotalFreight(totalBiltyFreight);
-      setTotalPaid(totalPaidAmount);
-      setTotalRemaining(outstandingBalance);
-      setTrucksCount(vehList.length > 0 ? vehList.length : chList.length);
-      setDriversCount(uniqueDrivers.length);
-      setCashBooksCount(cbCount);
-      setLahoreCount(lhr);
-      setKarachiCount(khi);
+      // 3. Reconcile financial & entity totals with centralized /api/admin/reports engine (excludes Sales Tax from revenue & deleted records)
+      let reportsReconciled: any = null;
+      try {
+        const repRes = await fetch("/api/admin/reports", { cache: "no-store" });
+        if (repRes.ok) {
+          const repJson = await repRes.json();
+          if (repJson?.success && repJson?.data) reportsReconciled = repJson.data;
+        }
+      } catch {}
+
+      if (reportsReconciled?.summary) {
+        const rs = reportsReconciled.summary;
+        const wc = reportsReconciled.warehouseComparison || {};
+        setConsignments(rs.totalConsignments ?? totalConsignments);
+        setPendingDeliveries(rs.inTransitConsignments ?? activeInTransit);
+        setDeliveredCount(rs.deliveredConsignments ?? delivered);
+        setCustomerCount(rs.totalCustomers ?? custCount);
+        setTotalFreight(rs.netFreightRevenue ?? totalBiltyFreight);
+        setTotalPaid(rs.totalCollected ?? totalPaidAmount);
+        setTotalRemaining(rs.totalOutstanding ?? outstandingBalance);
+        setTrucksCount(rs.totalVehicles ?? (vehList.length > 0 ? vehList.length : chList.length));
+        setDriversCount(rs.totalDrivers ?? uniqueDrivers.length);
+        setCashBooksCount(Array.isArray(reportsReconciled.cashBooks) ? reportsReconciled.cashBooks.length : cbCount);
+        setLahoreCount(wc.lahore?.count ?? lhr);
+        setKarachiCount(wc.karachi?.count ?? khi);
+      } else {
+        setConsignments(totalConsignments);
+        setPendingDeliveries(activeInTransit);
+        setDeliveredCount(delivered);
+        setCustomerCount(custCount);
+        setTotalFreight(totalBiltyFreight);
+        setTotalPaid(totalPaidAmount);
+        setTotalRemaining(outstandingBalance);
+        setTrucksCount(vehList.length > 0 ? vehList.length : chList.length);
+        setDriversCount(uniqueDrivers.length);
+        setCashBooksCount(cbCount);
+        setLahoreCount(lhr);
+        setKarachiCount(khi);
+      }
 
       // Format recent bilties
       const formattedRecent = uniqueBilties.slice(0, 6).map((c: any) => ({

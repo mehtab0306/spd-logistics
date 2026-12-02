@@ -59,6 +59,7 @@ import { PAKISTAN_CITIES, CARGO_DESCRIPTION_OPTIONS } from "@/lib/constants";
 import { TripleImageAttachment } from "@/components/shared/triple-image-attachment";
 import { HybridCombobox } from "@/components/ui/hybrid-combobox";
 import { supabase, isSupabaseConfigured, safeUpsertCustomer, generateUUID, withTimeout } from "@/lib/supabase";
+import { calculateConsignmentFinancials } from "@/lib/accounting-math";
 
 interface BiltyCargoItem {
   detail: string;
@@ -88,6 +89,10 @@ export default function NewBiltyPage() {
   const [customers, setCustomers] = useState<any[]>([]);
   const [drivers, setDrivers] = useState<any[]>([]);
   const [vehicles, setVehicles] = useState<any[]>([]);
+
+  // Multiple Loading & Unloading Points (up to 3 each per PDF specification)
+  const [loadingPoints, setLoadingPoints] = useState<string[]>(["", "", ""]);
+  const [unloadingPoints, setUnloadingPoints] = useState<string[]>(["", "", ""]);
 
   // Inline Quick Add Customer Modal State
   const [quickCustomerModalOpen, setQuickCustomerModalOpen] = useState(false);
@@ -132,12 +137,13 @@ export default function NewBiltyPage() {
     otherRemark: "",
   });
 
-  // Tax Controls (Income Tax 6% & Sales Tax 15%)
+  // Tax Controls (Sales Tax first, Income Tax WHT computed AFTER Sales Tax)
   const [taxSettings, setTaxSettings] = useState({
     incomeTaxEnabled: false,
     incomeTaxRate: "6",
     salesTaxEnabled: true,
     salesTaxRate: "15",
+    taxAuthority: "PRA" as "PRA" | "SRB" | "Other",
   });
 
   const [formData, setFormData] = useState({
@@ -194,33 +200,30 @@ export default function NewBiltyPage() {
     weightSlipPhoto: "",
   });
 
-  // Helper to generate sequential Bilty Number
-  const generateBiltyNumberCandidate = (hubCity: string = formData.origin) => {
-    const hub = hubCity.toUpperCase().includes("KARACHI") || hubCity === "KHI" ? "KHI" : "LHR";
-    const year = new Date().getFullYear();
-    const randomSeq = Math.floor(1000 + Math.random() * 9000);
-    return `SPD-${hub}-${year}-${randomSeq}`;
+  const fetchNextNumericBiltyNumber = async () => {
+    try {
+      const res = await fetch("/api/admin/bilty?nextNumber=1", { cache: "no-store" });
+      const json = await res.json();
+      if (json?.success && json?.nextNumber) {
+        return String(json.nextNumber);
+      }
+    } catch {}
+    return String(Math.floor(10000 + Math.random() * 90000));
   };
 
   useEffect(() => {
     fetchPrerequisites();
-    setFormData((prev) => {
-      const updates: any = {};
-      if (!prev.biltyNumber) {
-        updates.biltyNumber = generateBiltyNumberCandidate(prev.origin || "Karachi");
-      }
-      if (!prev.trackingId) {
-        updates.trackingId = `SPD-${Math.floor(100000 + Math.random() * 900000)}`;
-      }
-      if (Object.keys(updates).length > 0) {
-        return { ...prev, ...updates };
-      }
-      return prev;
+    fetchNextNumericBiltyNumber().then((nextNo) => {
+      setFormData((prev) => ({
+        ...prev,
+        biltyNumber: prev.biltyNumber || nextNo,
+        trackingId: prev.trackingId || `SPD-${Math.floor(100000 + Math.random() * 900000)}`,
+      }));
     });
   }, []);
 
-  const handleRegenerateBiltyNumber = () => {
-    const newNo = generateBiltyNumberCandidate(formData.origin);
+  const handleRegenerateBiltyNumber = async () => {
+    const newNo = await fetchNextNumericBiltyNumber();
     setFormData((prev) => ({ ...prev, manualBiltyNumber: "", biltyNumber: newNo }));
   };
 
@@ -582,20 +585,22 @@ export default function NewBiltyPage() {
   const discountNum = parseFloat(formData.discount) || 0;
   const paidNum = parseFloat(formData.paidAmount) || 0;
 
-  const subTotal = Math.max(0, baseFreightNum + totalAdditionalCharges - discountNum);
+  const financials = calculateConsignmentFinancials({
+    freight: baseFreightNum,
+    additionalCharges: totalAdditionalCharges,
+    discount: discountNum,
+    salesTaxRate: taxSettings.salesTaxEnabled ? parseFloat(taxSettings.salesTaxRate) || 0 : 0,
+    incomeTaxRate: taxSettings.incomeTaxEnabled ? parseFloat(taxSettings.incomeTaxRate) || 0 : 0,
+    paidAmount: paidNum,
+  });
 
-  const incomeTaxRateNum = parseFloat(taxSettings.incomeTaxRate) || 0;
-  const incomeTaxAmount = taxSettings.incomeTaxEnabled
-    ? Math.round(subTotal * (incomeTaxRateNum / 100))
-    : 0;
-
-  const salesTaxRateNum = parseFloat(taxSettings.salesTaxRate) || 0;
-  const salesTaxAmount = taxSettings.salesTaxEnabled
-    ? Math.round(subTotal * (salesTaxRateNum / 100))
-    : 0;
-
-  const grandTotal = subTotal + incomeTaxAmount + salesTaxAmount;
-  const remainingBalance = grandTotal - paidNum;
+  const subTotal = financials.subTotal;
+  const salesTaxRateNum = financials.salesTaxRate;
+  const salesTaxAmount = financials.salesTaxAmount;
+  const incomeTaxRateNum = financials.incomeTaxRate;
+  const incomeTaxAmount = financials.incomeTaxAmount;
+  const grandTotal = financials.grandTotal;
+  const remainingBalance = financials.remainingBalance;
 
   // Aggregate item quantities & weights for top-level schema compatibility
   const totalQuantity = items.reduce((sum, i) => sum + (parseInt(String(i.quantity)) || 1), 0);
@@ -691,8 +696,10 @@ export default function NewBiltyPage() {
     }
   };
 
-  const handleResetFormForNewBilty = () => {
-    const nextBiltyNo = generateBiltyNumberCandidate(formData.origin || "Karachi");
+  const handleResetFormForNewBilty = async () => {
+    const nextBiltyNo = await fetchNextNumericBiltyNumber();
+    setLoadingPoints(["", "", ""]);
+    setUnloadingPoints(["", "", ""]);
     setFormData({
       billTo: "Sender",
       amountType: "To Pay",
@@ -797,8 +804,7 @@ export default function NewBiltyPage() {
       const timestamp = new Date().toISOString();
       const manualInput = (formData.manualBiltyNumber || "").trim();
       const standardInput = (formData.biltyNumber || "").trim();
-      // If user entered a manual bilty number (e.g. 5040 or SPD-5040), save that exact string
-      const finalBiltyNumber = manualInput || standardInput || generateBiltyNumberCandidate(formData.origin || "Karachi");
+      const finalBiltyNumber = manualInput || standardInput || "AUTO";
       const manualBiltyNumberToSave = manualInput || finalBiltyNumber;
 
       const finalTrackingId =
@@ -806,11 +812,12 @@ export default function NewBiltyPage() {
         `SPD-${new Date().getFullYear()}-${Math.floor(100000 + Math.random() * 900000)}`;
 
       const bookingDate = formData.date ? formData.date.slice(0, 10) : new Date().toISOString().split("T")[0];
-      const primaryItem = items && items[0];
+      const primaryItem = validItems[0];
       const itemDesc = primaryPackageDetail?.trim() || primaryItem?.detail?.trim() || "General Commercial Merchandise";
       const pkgType = primaryItem?.freightAsPer ? `${primaryItem.freightAsPer} Packages` : "Bags / Cartons";
       const packagesCount = Number(totalQuantity) || Number(primaryItem?.quantity) || 1;
       const grossWeight = Number(totalWeight) || (primaryItem?.weight ? Number(primaryItem.weight) : 0) || 0;
+      const totalCbm = validItems.reduce((sum, i) => sum + (parseFloat(String(i.volume)) || 0), 0);
       const freightAmt = Number(baseFreightNum) || Number(formData.manualBaseFreight) || 0;
       const labourAmt = Number(labourNum) || Number(additionalBreakdown.labour) || 0;
       const otherAmt =
@@ -837,10 +844,15 @@ export default function NewBiltyPage() {
       const selectedVeh = vehicles.find((v) => String(v.id) === String(formData.vehicleId));
 
       const biltyUuid = generateUUID();
+      const idempotencyKey = `bilty-${biltyUuid}`;
+      const cleanLoadingPoints = loadingPoints.map((p) => p.trim()).filter(Boolean);
+      const cleanUnloadingPoints = unloadingPoints.map((p) => p.trim()).filter(Boolean);
+
       const newBiltyRecord = {
         id: biltyUuid,
+        idempotencyKey,
         biltyNumber: finalBiltyNumber,
-        manualBiltyNumber: manualBiltyNumberToSave,
+        manualBiltyNumber: manualBiltyNumberToSave === "AUTO" ? "" : manualBiltyNumberToSave,
         trackingId: finalTrackingId,
         date: formData.date ? new Date(formData.date).toISOString() : timestamp,
         bookingDate,
@@ -857,24 +869,25 @@ export default function NewBiltyPage() {
         receiverNtn: formData.receiverNtn || null,
         deliveryAddress: formData.deliveryAddress.trim() || formData.receiverAddress.trim(),
 
-        // Route
+        // Route & Multiple Loading/Unloading Stops (up to 3 each)
         origin: formData.origin?.trim() || "Karachi",
         destination: formData.destination?.trim() || "Lahore",
+        loadingPoints: cleanLoadingPoints,
+        unloadingPoints: cleanUnloadingPoints,
         warehouse: formData.warehouse || (formData.origin.toUpperCase().includes("LAHORE") ? "LAHORE" : "KARACHI"),
 
-        // Cargo Details (MUST NOT BE DROPPED)
+        // Cargo Details
         itemDescription: itemDesc,
         packageDetails: itemDesc,
         packagingType: pkgType,
         packagesCount,
         quantity: packagesCount,
         weight: grossWeight,
+        cbm: totalCbm,
+        cpm: totalCbm || null,
+        items: validItems,
 
-        // Dynamic Items
-        items,
-        cpm: parseFloat(String(items[0]?.volume)) || null,
-
-        // Financials & Terms
+        // Financials & Terms (Authoritative server-verified math)
         freightAmount: freightAmt,
         freight: freightAmt,
         labourCharges: labourAmt,
@@ -883,23 +896,22 @@ export default function NewBiltyPage() {
         additionalChargesBreakdown: {
           labour: labourNum,
           lifterCrane: lifterNum,
-          lifter: lifterNum,
           pickupLocal: pickupNum,
-          pickup: pickupNum,
           deliveryLocal: deliveryNum,
-          delivery: deliveryNum,
           godownStorage: godownNum,
-          godown: godownNum,
           other: otherNum,
           otherRemark: additionalBreakdown.otherRemark.trim() || "Other Operational Charges",
         },
         discount: discountNum,
         subTotal,
+        taxAuthority: taxSettings.taxAuthority,
         incomeTax: incomeTaxAmount,
-        incomeTaxRate: incomeTaxRateNum,
+        incomeTaxAmount,
+        incomeTaxRate: taxSettings.incomeTaxEnabled ? incomeTaxRateNum : 0,
         incomeTaxEnabled: taxSettings.incomeTaxEnabled,
         salesTax: salesTaxAmount,
-        salesTaxRate: salesTaxRateNum,
+        salesTaxAmount,
+        salesTaxRate: taxSettings.salesTaxEnabled ? salesTaxRateNum : 0,
         salesTaxEnabled: taxSettings.salesTaxEnabled,
         totalFreight: grandTotal,
         totalAmount: grandTotal,
@@ -911,10 +923,9 @@ export default function NewBiltyPage() {
 
         status: "Booked",
         shipmentStatus: formData.shipmentStatus || "BOOKED",
-
-        // Sheet 1 Specific Controls
         billTo: formData.billTo,
         dispatchMode: formData.dispatchMode,
+        consignmentType: formData.consignmentType,
         hideAmount: formData.hideAmount,
 
         // Commercial Identifiers
@@ -947,13 +958,12 @@ export default function NewBiltyPage() {
         biltyPhoto: formData.biltyPhoto || null,
         weightSlipPhoto: formData.weightSlipPhoto || null,
         photos: [formData.cargoPhoto, formData.biltyPhoto, formData.weightSlipPhoto].filter(Boolean),
-        isLocal: true,
         trackingEvents: [
           {
             id: `evt-${Date.now()}`,
             status: formData.shipmentStatus || "BOOKED",
             location: formData.origin,
-            notes: `Booking completed. Bilty #${finalBiltyNumber} registered (${formData.amountType}).`,
+            notes: `Booking completed (${formData.amountType}).`,
             timestamp,
           },
         ],
@@ -961,143 +971,37 @@ export default function NewBiltyPage() {
         updatedAt: timestamp,
       };
 
-      // 1. Enforce Cloud Database Persistence (Supabase PostgreSQL / Server API)
-      let savedSuccessfully = false;
-      let lastErrorMessage = "";
-
-      if (isSupabaseConfigured) {
-        try {
-          const biltyPayload: Record<string, any> = {
-            id: biltyUuid,
-            bilty_number: finalBiltyNumber || `SPD-${Date.now()}`,
-            manual_bilty_number: manualBiltyNumberToSave,
-            booking_date: newBiltyRecord.bookingDate,
-            sender_name: (newBiltyRecord.senderName || "Walk-in Shipper").trim(),
-            sender_phone: newBiltyRecord.senderPhone || null,
-            receiver_name: (newBiltyRecord.receiverName || "Consignee").trim(),
-            receiver_phone: newBiltyRecord.receiverPhone || null,
-            origin_station: (newBiltyRecord.origin || "Karachi").trim(),
-            destination_station: (newBiltyRecord.destination || "Lahore").trim(),
-            total_packages: Number(newBiltyRecord.packagesCount) || 1,
-            actual_weight: Number(newBiltyRecord.weight) || 0,
-            charged_weight: Number(newBiltyRecord.weight) || 0,
-            freight_amount: Number(newBiltyRecord.totalFreight) || 0,
-            advance_paid: Number(newBiltyRecord.paidAmount) || 0,
-            remaining_balance: Math.max(0, (Number(newBiltyRecord.totalFreight) || 0) - (Number(newBiltyRecord.paidAmount) || 0)),
-            status: newBiltyRecord.shipmentStatus || "Booked",
-            payment_mode: newBiltyRecord.paymentMode || "TO-PAY",
-          };
-
-          // Check if bilty with same bilty_number or ID already exists in Supabase
-          const checkRes: any = await withTimeout(
-            supabase
-              .from("bilties")
-              .select("id")
-              .or(`id.eq.${biltyUuid},bilty_number.eq.${finalBiltyNumber}`)
-              .maybeSingle(),
-            5000
-          ).catch(() => null);
-
-          let sbErr: any = null;
-          if (checkRes?.data) {
-            const { id: _, ...updatePayload } = biltyPayload;
-            const updateRes: any = await withTimeout(
-              supabase.from("bilties").update(updatePayload).eq("id", checkRes.data.id),
-              5000
-            ).catch((e) => ({ error: e }));
-            sbErr = updateRes?.error;
-          } else {
-            // Try clean insert matching target columns
-            const insRes: any = await withTimeout(
-              supabase.from("bilties").insert([biltyPayload]),
-              5000
-            ).catch((e) => ({ error: e }));
-            sbErr = insRes?.error;
-
-            // If table doesn't have manual_bilty_number column yet, retry without it
-            if (sbErr && sbErr.message?.toLowerCase().includes("manual_bilty_number")) {
-              const { manual_bilty_number: _, ...withoutManual } = biltyPayload;
-              const retryRes: any = await withTimeout(
-                supabase.from("bilties").insert([withoutManual]),
-                5000
-              ).catch((e) => ({ error: e }));
-              sbErr = retryRes?.error;
-            }
-
-            // If duplicate key exists, update instead
-            if (sbErr && (sbErr.code === "23505" || sbErr.message?.toLowerCase().includes("duplicate key"))) {
-              const updateRes: any = await withTimeout(
-                supabase.from("bilties").update(biltyPayload).eq("bilty_number", finalBiltyNumber),
-                5000
-              ).catch((e) => ({ error: e }));
-              sbErr = updateRes?.error;
-            }
-          }
-
-          if (!sbErr) {
-            savedSuccessfully = true;
-            saveStoredBilty(newBiltyRecord);
-            // Notify API in background for audit/notifications
-            fetch("/api/admin/bilty", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(newBiltyRecord),
-            }).catch(() => {});
-          } else {
-            console.warn("Direct Supabase bilty write error, initiating server fallback:", sbErr);
-          }
-        } catch (sbEx: any) {
-          console.warn("Direct Supabase bilty exception, initiating server fallback:", sbEx);
-        }
+      const apiRes = await fetch("/api/admin/bilty", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(newBiltyRecord),
+      });
+      const apiJson = await apiRes.json().catch(() => null);
+      if (!apiRes.ok || !apiJson?.success) {
+        throw new Error(apiJson?.error || `Server returned error (${apiRes.status}) saving Bilty.`);
       }
 
-      // 2. Resilient Server API Fallback (runs if direct Supabase failed, timed out, or unconfigured)
-      if (!savedSuccessfully) {
-        try {
-          const apiRes = await fetch("/api/admin/bilty", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(newBiltyRecord),
-          });
-          const apiJson = await apiRes.json().catch(() => null);
-          if (apiRes.ok && apiJson?.success) {
-            savedSuccessfully = true;
-            saveStoredBilty(newBiltyRecord);
-          } else {
-            lastErrorMessage = apiJson?.error || "Server could not persist bilty.";
-          }
-        } catch (apiErr: any) {
-          lastErrorMessage = apiErr?.message || "Server connection error";
-        }
-      }
+      const persisted = apiJson.data || newBiltyRecord;
+      const savedNo = persisted.biltyNumber || finalBiltyNumber;
+      saveStoredBilty(persisted);
 
-      if (!savedSuccessfully) {
-        throw new Error(
-          lastErrorMessage ||
-          "Database Save Failed: Could not persist Bilty. Please check connection."
-        );
-      }
-
-      // 2. Cache in sessionStorage for instant 0ms retrieval on detail/print page
       if (typeof window !== "undefined") {
         try {
-          sessionStorage.setItem("last_created_bilty", JSON.stringify(newBiltyRecord));
-          localStorage.setItem("spd_selected_bilty", JSON.stringify(newBiltyRecord));
+          sessionStorage.setItem("last_created_bilty", JSON.stringify(persisted));
+          localStorage.setItem("spd_selected_bilty", JSON.stringify(persisted));
         } catch {}
       }
 
-      // 3. Clear the form completely after affirmative save
-      handleResetFormForNewBilty();
+      await handleResetFormForNewBilty();
 
-      // 4. Clean success notification & redirect
-      const successMsg = `Consignment Bilty [${finalBiltyNumber}] saved successfully!`;
-      setSavedBilty(newBiltyRecord);
+      const successMsg = `Consignment Bilty [${savedNo}] saved successfully!`;
+      setSavedBilty(persisted);
       setSuccessMessage(successMsg);
       toast.success(successMsg);
 
       if (mode === "save_and_print") {
         setTimeout(() => {
-          router.push(`/admin/bilty/${encodeURIComponent(finalBiltyNumber)}`);
+          router.push(`/admin/bilty/${encodeURIComponent(persisted.id || savedNo)}`);
         }, 300);
       } else {
         setTimeout(() => {
@@ -1105,10 +1009,13 @@ export default function NewBiltyPage() {
         }, 600);
       }
     } catch (err: any) {
-      console.error("[NewBilty] Error:", err);
-      const msg = err.message || "Failed to create Bilty";
-      setFormError(msg);
-      toast.error(msg);
+      console.error("[NewBilty] Save Error:", err);
+      const rawMsg = err?.message || "Failed to save Bilty";
+      const friendlyMsg = rawMsg.includes("Load failed") || rawMsg.includes("Failed to fetch")
+        ? "Network/Payload error while saving Bilty. Ensure images are small and internet connection is stable, then try again."
+        : rawMsg;
+      setFormError(friendlyMsg);
+      toast.error(friendlyMsg);
     } finally {
       isSubmittingRef.current = false;
       setSubmitting(false);
@@ -1276,13 +1183,13 @@ export default function NewBiltyPage() {
             </div>
             <Input
               value={formData.manualBiltyNumber}
-              placeholder="e.g. 5040 or SPD-5040 (Leave blank for auto)"
+              placeholder=""
               onChange={(e) => {
                 const val = e.target.value.trimStart();
                 setFormData({
                   ...formData,
                   manualBiltyNumber: val,
-                  biltyNumber: val ? val.toUpperCase() : generateBiltyNumberCandidate(formData.origin || "Karachi"),
+                  biltyNumber: val ? val.toUpperCase() : formData.biltyNumber,
                 });
               }}
               className="rounded-xl h-10 text-xs font-mono tracking-wider font-bold text-slate-900 dark:text-slate-100 bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-700 focus:border-red-500"
@@ -1301,7 +1208,7 @@ export default function NewBiltyPage() {
                 className="text-[11px] font-bold text-red-700 hover:text-red-800 flex items-center gap-1 hover:underline"
               >
                 <RefreshCw className="w-3 h-3" />
-                <span>Auto-Generate</span>
+                <span>Next Number</span>
               </button>
             </div>
             <Input
@@ -1354,6 +1261,50 @@ export default function NewBiltyPage() {
               placeholder=""
               inputClassName="h-10 rounded-xl font-semibold"
             />
+          </div>
+
+          {/* Multiple Loading Points (Up to 3) & Multiple Unloading Points (Up to 3) */}
+          <div className="col-span-1 sm:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-xl bg-slate-50/80 dark:bg-slate-800/40 border border-slate-200/80 dark:border-slate-700/60">
+            <div className="space-y-1.5">
+              <Label className="text-[11px] font-bold uppercase text-slate-600 dark:text-slate-300">
+                Additional Loading Points (Up to 3)
+              </Label>
+              <div className="grid grid-cols-1 gap-1.5">
+                {loadingPoints.map((pt, idx) => (
+                  <Input
+                    key={`lp-${idx}`}
+                    value={pt}
+                    placeholder={`Loading Point ${idx + 1} (Optional)`}
+                    onChange={(e) => {
+                      const next = [...loadingPoints];
+                      next[idx] = e.target.value;
+                      setLoadingPoints(next);
+                    }}
+                    className="rounded-lg h-8 text-xs"
+                  />
+                ))}
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-[11px] font-bold uppercase text-slate-600 dark:text-slate-300">
+                Additional Unloading Points (Up to 3)
+              </Label>
+              <div className="grid grid-cols-1 gap-1.5">
+                {unloadingPoints.map((pt, idx) => (
+                  <Input
+                    key={`up-${idx}`}
+                    value={pt}
+                    placeholder={`Unloading Point ${idx + 1} (Optional)`}
+                    onChange={(e) => {
+                      const next = [...unloadingPoints];
+                      next[idx] = e.target.value;
+                      setUnloadingPoints(next);
+                    }}
+                    className="rounded-lg h-8 text-xs"
+                  />
+                ))}
+              </div>
+            </div>
           </div>
 
           {/* Dispatch Mode */}
@@ -1564,30 +1515,6 @@ export default function NewBiltyPage() {
               />
             </div>
 
-            <div className="space-y-1.5">
-              <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
-                Sender Phone (Optional)
-              </Label>
-              <Input
-                value={formData.senderPhone}
-                placeholder=""
-                onChange={(e) => setFormData({ ...formData, senderPhone: e.target.value })}
-                className="rounded-xl h-10 text-xs font-mono"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
-                Sender NTN / STRN
-              </Label>
-              <Input
-                value={formData.senderNtn}
-                placeholder=""
-                onChange={(e) => setFormData({ ...formData, senderNtn: e.target.value })}
-                className="rounded-xl h-10 text-xs font-mono"
-              />
-            </div>
-
             {selectedSenderCustomer?.currentRate ? (
               <div className="col-span-1 sm:col-span-2 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 flex items-center justify-between gap-3">
                 <div className="text-xs">
@@ -1617,9 +1544,9 @@ export default function NewBiltyPage() {
               </div>
             ) : null}
 
-            <div className="space-y-1.5">
+            <div className="col-span-1 sm:col-span-2 space-y-1.5">
               <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
-                Sender Address
+                Sender City / Hub Address
               </Label>
               <Input
                 value={formData.senderAddress}
@@ -1634,7 +1561,7 @@ export default function NewBiltyPage() {
           <FormSectionCard
             title="Receiver Party (Consignee)"
             badge="Destination"
-            description="Consignee contact, delivery site, and factory warehouse address"
+            description="Consignee name, destination city address, and factory/warehouse delivery address"
           >
             {selectedReceiverCustomer?.currentRate ? (
               <div className="col-span-1 sm:col-span-2 p-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 flex items-center justify-between gap-3">
@@ -1703,30 +1630,6 @@ export default function NewBiltyPage() {
                 <UserPlus className="w-4 h-4" />
                 <span>+ Add Customer</span>
               </Button>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
-                Receiver Phone (Optional)
-              </Label>
-              <Input
-                value={formData.receiverPhone}
-                placeholder=""
-                onChange={(e) => setFormData({ ...formData, receiverPhone: e.target.value })}
-                className="rounded-xl h-10 text-xs font-mono"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <Label className="text-xs font-bold uppercase text-slate-600 dark:text-slate-300">
-                Receiver NTN / STRN
-              </Label>
-              <Input
-                value={formData.receiverNtn}
-                placeholder=""
-                onChange={(e) => setFormData({ ...formData, receiverNtn: e.target.value })}
-                className="rounded-xl h-10 text-xs font-mono"
-              />
             </div>
 
             <div className="col-span-1 sm:col-span-2 space-y-1.5">
@@ -2263,44 +2166,7 @@ export default function NewBiltyPage() {
             </p>
           </div>
 
-          {/* Income Tax 6% Toggle & Input */}
-          <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2">
-            <div className="flex items-center justify-between">
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={taxSettings.incomeTaxEnabled}
-                  onChange={(e) =>
-                    setTaxSettings({ ...taxSettings, incomeTaxEnabled: e.target.checked })
-                  }
-                  className="w-4 h-4 rounded text-red-700 focus:ring-red-500"
-                />
-                <span className="text-xs font-bold text-slate-900 dark:text-white">
-                  Income Tax (WHT)
-                </span>
-              </label>
-              <span className="font-mono text-xs font-bold text-slate-800 dark:text-slate-200">
-                {formatCurrency(incomeTaxAmount)}
-              </span>
-            </div>
-            {taxSettings.incomeTaxEnabled && (
-              <div className="flex items-center gap-2 pt-1">
-                <Label className="text-[11px] font-semibold text-slate-500">Rate (%):</Label>
-                <Input
-                  type="number"
-                  step="any"
-                  value={taxSettings.incomeTaxRate}
-                  placeholder=""
-                  onChange={(e) =>
-                    setTaxSettings({ ...taxSettings, incomeTaxRate: e.target.value })
-                  }
-                  className="rounded-xl h-8 w-24 text-xs font-mono font-bold"
-                />
-              </div>
-            )}
-          </div>
-
-          {/* Sales Tax Toggle & Input */}
+          {/* Sales Tax Toggle, Authority & Input */}
           <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2">
             <div className="flex items-center justify-between">
               <label className="flex items-center gap-2 cursor-pointer">
@@ -2313,7 +2179,7 @@ export default function NewBiltyPage() {
                   className="w-4 h-4 rounded text-blue-800 focus:ring-blue-500"
                 />
                 <span className="text-xs font-bold text-slate-900 dark:text-white">
-                  Sales Tax (PRA / SRB)
+                  Sales Tax ({taxSettings.taxAuthority})
                 </span>
               </label>
               <span className="font-mono text-xs font-bold text-blue-700 dark:text-blue-300">
@@ -2321,15 +2187,68 @@ export default function NewBiltyPage() {
               </span>
             </div>
             {taxSettings.salesTaxEnabled && (
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-[11px] font-semibold text-slate-500">Rate (%):</Label>
+                  <Input
+                    type="number"
+                    step="any"
+                    value={taxSettings.salesTaxRate}
+                    placeholder=""
+                    onChange={(e) =>
+                      setTaxSettings({ ...taxSettings, salesTaxRate: e.target.value })
+                    }
+                    className="rounded-xl h-8 w-20 text-xs font-mono font-bold"
+                  />
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Label className="text-[11px] font-semibold text-slate-500">Authority:</Label>
+                  <select
+                    value={taxSettings.taxAuthority}
+                    onChange={(e) =>
+                      setTaxSettings({ ...taxSettings, taxAuthority: e.target.value as "PRA" | "SRB" | "Other" })
+                    }
+                    className="h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-xs font-bold"
+                  >
+                    <option value="PRA">PRA (Punjab)</option>
+                    <option value="SRB">SRB (Sindh)</option>
+                    <option value="Other">Other / FBR</option>
+                  </select>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Income Tax WHT Toggle & Input (Computed AFTER Sales Tax) */}
+          <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 space-y-2">
+            <div className="flex items-center justify-between">
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={taxSettings.incomeTaxEnabled}
+                  onChange={(e) =>
+                    setTaxSettings({ ...taxSettings, incomeTaxEnabled: e.target.checked })
+                  }
+                  className="w-4 h-4 rounded text-red-700 focus:ring-red-500"
+                />
+                <span className="text-xs font-bold text-slate-900 dark:text-white">
+                  Income Tax WHT <span className="text-[10px] font-normal text-slate-500">(After Sales Tax)</span>
+                </span>
+              </label>
+              <span className="font-mono text-xs font-bold text-slate-800 dark:text-slate-200">
+                {formatCurrency(incomeTaxAmount)}
+              </span>
+            </div>
+            {taxSettings.incomeTaxEnabled && (
               <div className="flex items-center gap-2 pt-1">
-                <Label className="text-[11px] font-semibold text-slate-500">Rate (%):</Label>
+                <Label className="text-[11px] font-semibold text-slate-500">Rate (% on Sub+GST):</Label>
                 <Input
                   type="number"
                   step="any"
-                  value={taxSettings.salesTaxRate}
+                  value={taxSettings.incomeTaxRate}
                   placeholder=""
                   onChange={(e) =>
-                    setTaxSettings({ ...taxSettings, salesTaxRate: e.target.value })
+                    setTaxSettings({ ...taxSettings, incomeTaxRate: e.target.value })
                   }
                   className="rounded-xl h-8 w-24 text-xs font-mono font-bold"
                 />

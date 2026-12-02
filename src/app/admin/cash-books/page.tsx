@@ -49,6 +49,9 @@ import {
   CreditCard,
   ChevronRight,
   Paperclip,
+  ArrowLeftRight,
+  FolderKanban,
+  Users,
 } from "lucide-react";
 import { formatCurrency, formatDate, cn } from "@/lib/utils";
 import { useSmartHighlight } from "@/hooks/use-smart-highlight";
@@ -82,13 +85,20 @@ interface TransactionItem {
   voucherNumber?: string;
   description: string;
   category?: string;
+  expenseFolder?: string;
   party?: string;
   accountPerson?: string;
   debit: number;
   credit: number;
   balance: number;
+  runningBalance?: number;
   paymentMethod: string;
   notes?: string;
+  targetAccountType?: string;
+  targetAccountId?: string;
+  targetAccountName?: string;
+  targetCashBookId?: string;
+  isInternalTransfer?: boolean;
   customerId?: string;
   customer?: { id: string; name: string; phone?: string; companyName?: string };
   vehicleId?: string;
@@ -113,6 +123,7 @@ const CASH_IN_CATEGORIES = [
   "Bank Withdrawal",
   "Capital Inflow",
   "Advance Received",
+  "Driver Advance Return",
   "Refund / Claim",
   "Inter-Cash-Book Transfer In",
   "Other Income",
@@ -125,17 +136,48 @@ const CASH_OUT_CATEGORIES = [
   "Employee Salary",
   "Transporter Payment",
   "Broker Payment",
+  "Market Vehicle Freight Payment",
   "Vehicle Maintenance / Repair",
+  "Tyres & Spare Parts",
   "Labour / Loading / Unloading",
   "Lifter / Crane Charges",
   "Local Delivery Expense",
   "Bilty Specific Expense",
   "Challan Trip Expense",
+  "Godown Rent",
+  "Electricity & Utilities",
+  "Office Expense / Stationery",
   "Inter-Cash-Book Transfer",
   "Toll & Tax / Chungi",
-  "Office Expense / Utility",
   "Bank Deposit",
   "Other Operational Expense",
+];
+
+const EXPENSE_FOLDERS = [
+  "Staff Salaries",
+  "Office Expenses",
+  "Godown Rent",
+  "Electricity & Utilities",
+  "Diesel / Fuel",
+  "Driver & Trip Expense",
+  "Broker & Freight Payment",
+  "Tyres & Maintenance",
+  "Loading / Labour",
+  "Taxes & Tolls",
+  "Internal Transfer",
+  "Misc",
+];
+
+const LINKED_ACCOUNT_TYPES = [
+  { value: "NONE", label: "Direct Counter / Expense Only (No Sub-Ledger)" },
+  { value: "CUSTOMER", label: "Customer Account Ledger (Receivable / Credit)" },
+  { value: "DRIVER", label: "Driver Account Ledger (Advance / Salary / Trip Allowance)" },
+  { value: "MARKET_VEHICLE", label: "Market Vehicle Ledger (Hired Truck Advance / Balance)" },
+  { value: "BROKER", label: "Broker / Commission Agent Payment" },
+  { value: "COMPANY_VEHICLE_TRIP", label: "Company Vehicle Ledger (Diesel / Tyres / Parts / Repair)" },
+  { value: "STAFF_EMPLOYEE", label: "Office Staff / Employee Salary & Advance" },
+  { value: "SUPPLIER", label: "Supplier / Vendor (Tyre Shop / Fuel Pump / Parts)" },
+  { value: "CASH_BOOK_TRANSFER", label: "Inter-Cash-Book Transfer (Move Cash Between Books)" },
 ];
 
 export default function CashBooksPage() {
@@ -166,16 +208,20 @@ function CashBooksContent() {
   const [loading, setLoading] = useState(true);
   const [txLoading, setTxLoading] = useState(false);
 
-  // Reference data for transport linking
+  // Reference data for transport & account linking
   const [vehicles, setVehicles] = useState<any[]>([]);
+  const [marketVehicles, setMarketVehicles] = useState<any[]>([]);
   const [drivers, setDrivers] = useState<any[]>([]);
   const [customers, setCustomers] = useState<any[]>([]);
+  const [staffList, setStaffList] = useState<any[]>([]);
+  const [suppliers, setSuppliers] = useState<any[]>([]);
   const [challans, setChallans] = useState<any[]>([]);
   const [bilties, setBilties] = useState<any[]>([]);
 
   // Search & Filter state
   const [search, setSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState("ALL");
+  const [expenseFolderFilter, setExpenseFolderFilter] = useState("ALL");
   const [typeFilter, setTypeFilter] = useState<"ALL" | "IN" | "OUT">("ALL");
   const [dateFilterMode, setDateFilterMode] = useState<"ALL" | "TODAY" | "YESTERDAY" | "THIS_WEEK" | "THIS_MONTH" | "CUSTOM">("ALL");
   const [startDate, setStartDate] = useState("");
@@ -184,6 +230,17 @@ function CashBooksContent() {
   // Modals
   const [cashInModalOpen, setCashInModalOpen] = useState(false);
   const [cashOutModalOpen, setCashOutModalOpen] = useState(false);
+  const [staffModalOpen, setStaffModalOpen] = useState(false);
+  const [savingStaff, setSavingStaff] = useState(false);
+  const [staffForm, setStaffForm] = useState({
+    kind: "STAFF" as "STAFF" | "SUPPLIER",
+    name: "",
+    phone: "",
+    roleOrCategory: "",
+    city: "Lahore",
+    salaryMonthly: "",
+    openingBalance: "0",
+  });
   const [createBookOpen, setCreateBookOpen] = useState(false);
   const [deleteTx, setDeleteTx] = useState<TransactionItem | null>(null);
   const [deletingTx, setDeletingTx] = useState(false);
@@ -217,11 +274,16 @@ function CashBooksContent() {
     date: new Date().toISOString().slice(0, 10),
     amount: "",
     category: "",
+    expenseFolder: "",
     party: "",
     description: "",
     paymentMethod: "CASH",
     voucherNumber: "",
     notes: "",
+    targetAccountType: "NONE",
+    targetAccountId: "",
+    targetAccountName: "",
+    targetCashBookId: "",
     customerId: "",
     vehicleId: "",
     vehicleNumber: "",
@@ -305,7 +367,7 @@ function CashBooksContent() {
     if (selectedBook) {
       fetchTransactions(selectedBook.id);
     }
-  }, [selectedBook?.id, categoryFilter, typeFilter, startDate, endDate]);
+  }, [selectedBook?.id, categoryFilter, expenseFolderFilter, typeFilter, startDate, endDate]);
 
   const fetchCashBooks = async () => {
     try {
@@ -393,84 +455,19 @@ function CashBooksContent() {
       setTxLoading(true);
       const params = new URLSearchParams({ cashBookId: bookId });
       if (categoryFilter !== "ALL") params.append("category", categoryFilter);
+      if (expenseFolderFilter !== "ALL") params.append("expenseFolder", expenseFolderFilter);
       if (typeFilter !== "ALL") params.append("type", typeFilter);
       if (startDate) params.append("startDate", startDate);
       if (endDate) params.append("endDate", endDate);
 
-      // 1. Check Supabase cloud database
-      let supabaseTxs: any[] = [];
-      if (isSupabaseConfigured) {
-        try {
-          const { data: sbData, error: sbErr } = await supabase
-            .from("cash_books")
-            .select("*")
-            .order("created_at", { ascending: false });
-          if (!sbErr && Array.isArray(sbData)) {
-            supabaseTxs = sbData.map((t: any) => ({
-              id: t.id,
-              date: t.date || t.created_at,
-              voucherNumber: t.id.slice(0, 8),
-              description: t.description || "",
-              party: t.party || "",
-              type: t.type === "IN" ? "IN" : "OUT",
-              amount: Number(t.amount) || 0,
-              credit: t.type === "IN" ? Number(t.amount) || 0 : 0,
-              debit: t.type === "OUT" ? Number(t.amount) || 0 : 0,
-              balance: Number(t.balance) || 0,
-              category: t.category || (t.type === "IN" ? "Cash In" : "Cash Out"),
-              paymentMethod: "CASH",
-              createdAt: t.created_at,
-            }));
-          }
-
-          // Also include advance freight inflows from Supabase bilties
-          try {
-            const { data: sbBilties } = await supabase
-              .from("bilties")
-              .select("*")
-              .gt("advance_paid", 0)
-              .order("created_at", { ascending: false });
-            if (Array.isArray(sbBilties)) {
-              for (const b of sbBilties) {
-                const bNum = b.manual_bilty_number || b.bilty_number || b.id;
-                const txId = `bilty-adv-${b.id}`;
-                supabaseTxs.push({
-                  id: txId,
-                  date: b.created_at,
-                  voucherNumber: `ADV-${String(bNum).slice(-6)}`,
-                  description: `Advance Freight Received: Bilty #${bNum} (${b.sender_name || "Party"})`,
-                  type: "IN",
-                  amount: Number(b.advance_paid) || 0,
-                  credit: Number(b.advance_paid) || 0,
-                  debit: 0,
-                  category: "Freight Collection",
-                  party: b.sender_name,
-                  paymentMethod: b.payment_mode || "CASH",
-                  createdAt: b.created_at,
-                });
-              }
-            }
-          } catch (bErr) {
-            console.warn("Supabase bilty cash query notice:", bErr);
-          }
-        } catch (e) {
-          console.warn("Supabase transactions fetch warning:", e);
-        }
-      }
-
-      const res = await fetch(`/api/admin/cash-books?${params.toString()}`);
+      const res = await fetch(`/api/admin/cash-books?${params.toString()}`, { cache: "no-store" });
       const data = await res.json();
       if (data.success && data.data) {
         const apiTxs = data.data.transactions || [];
-        const mergedMap = new Map<string, any>();
-        supabaseTxs.forEach((t) => mergedMap.set(t.id, t));
-        apiTxs.forEach((t: any) => mergedMap.set(t.id, t));
-        const finalTxs = Array.from(mergedMap.values()).sort(
-          (a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime()
+        const finalTxs = [...apiTxs].sort(
+          (a, b) => new Date(b.date || b.createdAt || 0).getTime() - new Date(a.date || a.createdAt || 0).getTime()
         );
-
         setTransactions(finalTxs);
-        // Update selectedBook balances directly
         setSelectedBook((prev) => {
           if (!prev) return null;
           return {
@@ -478,11 +475,9 @@ function CashBooksContent() {
             totalCredits: data.data.totalCredits ?? prev.totalCredits,
             totalDebits: data.data.totalDebits ?? prev.totalDebits,
             currentBalance: data.data.currentBalance ?? prev.currentBalance,
-            transactionCount: finalTxs.length,
+            transactionCount: data.data.totalTransactionCount ?? finalTxs.length,
           };
         });
-      } else if (supabaseTxs.length > 0) {
-        setTransactions(supabaseTxs);
       }
     } catch (err) {
       console.error("Error fetching transactions:", err);
@@ -493,17 +488,26 @@ function CashBooksContent() {
 
   const fetchDropdownData = async () => {
     try {
-      const [vRes, dRes, cRes, chRes, bRes] = await Promise.allSettled([
+      const [vRes, mvRes, dRes, cRes, ssRes, chRes, bRes] = await Promise.allSettled([
         fetch("/api/admin/vehicles").then((r) => r.json()),
+        fetch("/api/admin/market-vehicles").then((r) => r.json()),
         fetch("/api/admin/drivers").then((r) => r.json()),
         fetch("/api/admin/customers").then((r) => r.json()),
+        fetch("/api/admin/staff-suppliers").then((r) => r.json()),
         fetch("/api/admin/challan").then((r) => r.json()),
         fetch("/api/admin/bilty").then((r) => r.json()),
       ]);
 
       if (vRes.status === "fulfilled" && vRes.value?.vehicles) setVehicles(vRes.value.vehicles);
+      if (mvRes.status === "fulfilled" && Array.isArray(mvRes.value?.marketVehicles)) {
+        setMarketVehicles(mvRes.value.marketVehicles);
+      }
       if (dRes.status === "fulfilled" && dRes.value?.drivers) setDrivers(dRes.value.drivers);
       if (cRes.status === "fulfilled" && cRes.value?.customers) setCustomers(cRes.value.customers);
+      if (ssRes.status === "fulfilled") {
+        if (Array.isArray(ssRes.value?.staff)) setStaffList(ssRes.value.staff);
+        if (Array.isArray(ssRes.value?.suppliers)) setSuppliers(ssRes.value.suppliers);
+      }
       if (chRes.status === "fulfilled" && chRes.value?.challans) setChallans(chRes.value.challans);
       if (bRes.status === "fulfilled" && bRes.value?.consignments) setBilties(bRes.value.consignments);
     } catch (err) {
@@ -568,6 +572,8 @@ function CashBooksContent() {
     setTxFormData({
       ...initialTxState,
       category: "Freight Collection",
+      expenseFolder: "Customer / Freight Receipt",
+      targetAccountType: "CUSTOMER",
       paymentMethod: "CASH",
     });
     setCashInModalOpen(true);
@@ -578,9 +584,58 @@ function CashBooksContent() {
     setTxFormData({
       ...initialTxState,
       category: "Diesel / Fuel",
+      expenseFolder: "Diesel / Fuel",
+      targetAccountType: "NONE",
       paymentMethod: "CASH",
     });
     setCashOutModalOpen(true);
+  };
+
+  // Open Inter-Cash-Book Transfer Shortcut
+  const openBookTransfer = () => {
+    const otherBook = cashBooks.find((b) => b.id !== selectedBook?.id);
+    setTxFormData({
+      ...initialTxState,
+      category: "Inter-Cash-Book Transfer",
+      expenseFolder: "Internal Transfer",
+      targetAccountType: "CASH_BOOK_TRANSFER",
+      targetCashBookId: otherBook?.id || "",
+      targetAccountId: otherBook?.id || "",
+      targetAccountName: otherBook?.name || "",
+      party: otherBook?.name || "",
+      paymentMethod: "CASH",
+    });
+    setCashOutModalOpen(true);
+  };
+
+  const handleSaveStaffOrSupplier = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!staffForm.name.trim()) return;
+    setSavingStaff(true);
+    try {
+      const res = await fetch("/api/admin/staff-suppliers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(staffForm),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || "Failed to create entry");
+      toast.success(`${staffForm.kind === "STAFF" ? "Staff employee" : "Supplier"} added to directory!`);
+      setStaffForm({
+        kind: staffForm.kind,
+        name: "",
+        phone: "",
+        roleOrCategory: "",
+        city: "Lahore",
+        salaryMonthly: "",
+        openingBalance: "0",
+      });
+      await fetchDropdownData();
+    } catch (err: any) {
+      toast.error(err.message || "Failed to add directory member");
+    } finally {
+      setSavingStaff(false);
+    }
   };
 
   // Submit Cash IN
@@ -595,6 +650,7 @@ function CashBooksContent() {
 
     try {
       setSubmitting(true);
+      const idempotencyKey = `cbin-${selectedBook.id}-${txFormData.date}-${amountVal}-${Date.now()}`;
       const payload = {
         cashBookId: selectedBook.id,
         type: "IN",
@@ -602,15 +658,22 @@ function CashBooksContent() {
         date: txFormData.date,
         voucherNumber: txFormData.voucherNumber || undefined,
         category: txFormData.category || "Freight Collection",
-        party: txFormData.party || undefined,
-        accountPerson: txFormData.party || undefined,
-        description: txFormData.description || `${txFormData.category || "Cash Inflow"} - ${txFormData.party || "Counter"}`,
+        expenseFolder: txFormData.expenseFolder || "Customer / Freight Receipt",
+        targetAccountType: txFormData.targetAccountType || "NONE",
+        targetAccountId: txFormData.targetAccountId || txFormData.customerId || txFormData.driverId || undefined,
+        targetAccountName: txFormData.targetAccountName || txFormData.party || undefined,
+        party: txFormData.party || txFormData.targetAccountName || undefined,
+        accountPerson: txFormData.party || txFormData.targetAccountName || undefined,
+        description: txFormData.description || `${txFormData.category || "Cash Inflow"} - ${txFormData.party || txFormData.targetAccountName || "Counter"}`,
         paymentMethod: txFormData.paymentMethod || "CASH",
         notes: txFormData.notes || undefined,
-        customerId: txFormData.customerId || undefined,
+        customerId: txFormData.customerId || (txFormData.targetAccountType === "CUSTOMER" ? txFormData.targetAccountId : undefined) || undefined,
+        driverId: txFormData.driverId || (txFormData.targetAccountType === "DRIVER" ? txFormData.targetAccountId : undefined) || undefined,
+        driverName: txFormData.driverName || undefined,
         biltyId: txFormData.biltyId || undefined,
         biltyNumber: txFormData.biltyNumber || undefined,
         attachment: txFormData.attachment || undefined,
+        idempotencyKey,
       };
 
       const res = await fetch("/api/admin/cash-books", {
@@ -619,35 +682,17 @@ function CashBooksContent() {
         body: JSON.stringify(payload),
       });
 
-      // Supabase cloud insertion
-      if (isSupabaseConfigured) {
-        try {
-          await supabase.from("cash_books").upsert([
-            {
-              id: `cb-in-${Date.now()}`,
-              date: txFormData.date,
-              description: payload.description || payload.category,
-              category: payload.category || "Freight Collection",
-              party: payload.party || null,
-              type: "IN",
-              amount: amountVal,
-              balance: (selectedBook?.currentBalance || 0) + amountVal,
-            },
-          ]);
-        } catch (sbErr) {
-          console.warn("Supabase record Cash IN warning:", sbErr);
-        }
-      }
-
       const data = await res.json();
       if (!res.ok || !data.success) {
         throw new Error(data.error || "Failed to record Cash IN");
       }
 
       setCashInModalOpen(false);
-      setFeedback({ type: "success", message: `Cash IN Rs ${amountVal.toLocaleString()} recorded successfully!` });
+      toast.success(data.message || `Cash IN Rs ${amountVal.toLocaleString()} recorded!`);
+      setFeedback({ type: "success", message: data.message || `Cash IN Rs ${amountVal.toLocaleString()} recorded successfully!` });
       await fetchCashBooks();
       await fetchTransactions(selectedBook.id);
+      await fetchDropdownData();
     } catch (err: any) {
       setFeedback({ type: "error", message: err.message || "Failed to record Cash IN" });
     } finally {
@@ -665,8 +710,14 @@ function CashBooksContent() {
       return;
     }
 
+    if (txFormData.targetAccountType === "CASH_BOOK_TRANSFER" && (!txFormData.targetCashBookId || txFormData.targetCashBookId === selectedBook.id)) {
+      setFeedback({ type: "error", message: "Please choose a different destination Cash Book for transfer." });
+      return;
+    }
+
     try {
       setSubmitting(true);
+      const idempotencyKey = `cbout-${selectedBook.id}-${txFormData.date}-${amountVal}-${Date.now()}`;
       const payload = {
         cashBookId: selectedBook.id,
         type: "OUT",
@@ -674,16 +725,22 @@ function CashBooksContent() {
         date: txFormData.date,
         voucherNumber: txFormData.voucherNumber || undefined,
         category: txFormData.category || "Diesel / Fuel",
-        party: txFormData.party || undefined,
-        accountPerson: txFormData.party || undefined,
+        expenseFolder: txFormData.expenseFolder || undefined,
+        targetAccountType: txFormData.targetAccountType || "NONE",
+        targetAccountId: txFormData.targetAccountId || undefined,
+        targetAccountName: txFormData.targetAccountName || txFormData.party || undefined,
+        targetCashBookId: txFormData.targetCashBookId || undefined,
+        party: txFormData.party || txFormData.targetAccountName || undefined,
+        accountPerson: txFormData.party || txFormData.targetAccountName || undefined,
         description:
           txFormData.description ||
-          `${txFormData.category} ${txFormData.vehicleNumber ? "• " + txFormData.vehicleNumber : ""} ${txFormData.party ? "• " + txFormData.party : ""}`,
+          `${txFormData.category}${txFormData.vehicleNumber ? " • " + txFormData.vehicleNumber : ""}${txFormData.targetAccountName || txFormData.party ? " • " + (txFormData.targetAccountName || txFormData.party) : ""}`,
         paymentMethod: txFormData.paymentMethod || "CASH",
         notes: txFormData.notes || undefined,
-        vehicleId: txFormData.vehicleId || undefined,
+        customerId: txFormData.customerId || (txFormData.targetAccountType === "CUSTOMER" ? txFormData.targetAccountId : undefined) || undefined,
+        vehicleId: txFormData.vehicleId || (txFormData.targetAccountType === "COMPANY_VEHICLE_TRIP" ? txFormData.targetAccountId : undefined) || undefined,
         vehicleNumber: txFormData.vehicleNumber || undefined,
-        driverId: txFormData.driverId || undefined,
+        driverId: txFormData.driverId || (txFormData.targetAccountType === "DRIVER" ? txFormData.targetAccountId : undefined) || undefined,
         driverName: txFormData.driverName || undefined,
         challanId: txFormData.challanId || undefined,
         challanNumber: txFormData.challanNumber || undefined,
@@ -691,6 +748,7 @@ function CashBooksContent() {
         biltyNumber: txFormData.biltyNumber || undefined,
         route: txFormData.route || undefined,
         attachment: txFormData.attachment || undefined,
+        idempotencyKey,
       };
 
       const res = await fetch("/api/admin/cash-books", {
@@ -699,35 +757,17 @@ function CashBooksContent() {
         body: JSON.stringify(payload),
       });
 
-      // Supabase cloud insertion
-      if (isSupabaseConfigured) {
-        try {
-          await supabase.from("cash_books").upsert([
-            {
-              id: `cb-out-${Date.now()}`,
-              date: txFormData.date,
-              description: payload.description || payload.category,
-              category: payload.category || "Diesel / Fuel",
-              party: payload.party || null,
-              type: "OUT",
-              amount: amountVal,
-              balance: (selectedBook?.currentBalance || 0) - amountVal,
-            },
-          ]);
-        } catch (sbErr) {
-          console.warn("Supabase record Cash OUT warning:", sbErr);
-        }
-      }
-
       const data = await res.json();
       if (!res.ok || !data.success) {
         throw new Error(data.error || "Failed to record Cash OUT");
       }
 
       setCashOutModalOpen(false);
-      setFeedback({ type: "success", message: `Cash OUT Rs ${amountVal.toLocaleString()} recorded successfully!` });
+      toast.success(data.message || `Cash OUT Rs ${amountVal.toLocaleString()} recorded!`);
+      setFeedback({ type: "success", message: data.message || `Cash OUT Rs ${amountVal.toLocaleString()} recorded successfully!` });
       await fetchCashBooks();
       await fetchTransactions(selectedBook.id);
+      await fetchDropdownData();
     } catch (err: any) {
       setFeedback({ type: "error", message: err.message || "Failed to record Cash OUT" });
     } finally {
@@ -1553,6 +1593,37 @@ function CashBooksContent() {
         </button>
       </div>
 
+      {/* LINKED ACCOUNTS TRANSFER & DIRECTORY SHORTCUT BAR */}
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 rounded-xl px-4 py-2.5">
+        <div className="text-xs text-slate-600 dark:text-slate-300 flex items-center gap-2">
+          <FolderKanban className="w-4 h-4 text-spd-blue shrink-0" />
+          <span>Every payment automatically routes to the selected Driver, Broker, Vehicle, Customer, Staff, Supplier, or Cash Book ledger.</span>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={openBookTransfer}
+            disabled={!selectedBook || cashBooks.length < 2}
+            className="h-8 rounded-lg text-xs font-bold gap-1.5 border-blue-200 text-spd-blue hover:bg-blue-50"
+          >
+            <ArrowLeftRight className="w-3.5 h-3.5" />
+            Transfer to Another Cash Book
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => setStaffModalOpen(true)}
+            className="h-8 rounded-lg text-xs font-bold gap-1.5"
+          >
+            <Users className="w-3.5 h-3.5 text-emerald-600" />
+            Staff &amp; Suppliers ({staffList.length + suppliers.length})
+          </Button>
+        </div>
+      </div>
+
       {/* ======================================================== */}
       {/* 4 TOP SUMMARY STAT CARDS */}
       {/* ======================================================== */}
@@ -1685,27 +1756,42 @@ function CashBooksContent() {
           </div>
         </div>
 
-        {/* Filter bar: Search, Type, Category */}
+        {/* Filter bar: Search, Type, Expense Folder, Category */}
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-          <div className="sm:col-span-6 relative">
+          <div className="sm:col-span-4 relative">
             <Search className="w-4 h-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
             <Input
-              placeholder="Search by party, diesel, vehicle #, challan, bilty, voucher..."
+              placeholder="Search party, diesel, vehicle, challan, bilty..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="pl-9 h-9 text-xs rounded-xl"
             />
           </div>
 
-          <div className="sm:col-span-3">
+          <div className="sm:col-span-2">
             <select
               value={typeFilter}
               onChange={(e) => setTypeFilter(e.target.value as any)}
               className="w-full h-9 rounded-xl border border-input bg-background px-3 text-xs font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
-              <option value="ALL">All Entries (IN & OUT)</option>
-              <option value="IN">Cash IN Only (آمد)</option>
-              <option value="OUT">Cash OUT Only (خرچہ)</option>
+              <option value="ALL">IN &amp; OUT</option>
+              <option value="IN">Cash IN (آمد)</option>
+              <option value="OUT">Cash OUT (خرچہ)</option>
+            </select>
+          </div>
+
+          <div className="sm:col-span-3">
+            <select
+              value={expenseFolderFilter}
+              onChange={(e) => setExpenseFolderFilter(e.target.value)}
+              className="w-full h-9 rounded-xl border border-input bg-background px-3 text-xs font-medium focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <option value="ALL">All Expense Folders</option>
+              {EXPENSE_FOLDERS.map((f) => (
+                <option key={f} value={f}>
+                  {f}
+                </option>
+              ))}
             </select>
           </div>
 
@@ -2445,31 +2531,90 @@ function CashBooksContent() {
               </div>
             </div>
 
-            {/* Customer / Party Linking */}
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <Label className="text-xs font-bold">Link Customer / Client</Label>
-                <select
-                  value={txFormData.customerId}
-                  onChange={(e) => {
-                    const cust = customers.find((c) => c.id === e.target.value);
-                    setTxFormData({
-                      ...txFormData,
-                      customerId: e.target.value,
-                      party: cust ? (cust.companyName || cust.name) : txFormData.party,
-                    });
-                  }}
-                  className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
-                >
-                  <option value="">-- None / Direct Counter --</option>
-                  {customers.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.companyName || c.name} ({c.city || "Client"})
-                    </option>
-                  ))}
-                </select>
-              </div>
+            {/* Linked Account Routing for Cash IN */}
+            <div className="p-3 bg-emerald-50/50 dark:bg-emerald-950/20 rounded-xl border border-emerald-200/70 dark:border-emerald-900/50 space-y-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <Label className="text-[11px] font-bold">Source Account Ledger</Label>
+                  <select
+                    value={txFormData.targetAccountType}
+                    onChange={(e) =>
+                      setTxFormData({
+                        ...txFormData,
+                        targetAccountType: e.target.value,
+                        targetAccountId: "",
+                        targetAccountName: "",
+                        customerId: "",
+                        driverId: "",
+                      })
+                    }
+                    className="w-full h-9 rounded-md border border-input bg-background px-2.5 text-xs mt-1"
+                  >
+                    <option value="CUSTOMER">Customer Payment / Receivable</option>
+                    <option value="DRIVER">Driver Return / Recovery</option>
+                    <option value="NONE">Direct Counter Cash / Misc</option>
+                  </select>
+                </div>
 
+                {txFormData.targetAccountType === "CUSTOMER" && (
+                  <div>
+                    <Label className="text-[11px] font-bold">Select Customer Account</Label>
+                    <select
+                      value={txFormData.customerId}
+                      onChange={(e) => {
+                        const cust = customers.find((c) => c.id === e.target.value);
+                        setTxFormData({
+                          ...txFormData,
+                          customerId: e.target.value,
+                          targetAccountId: e.target.value,
+                          targetAccountName: cust ? (cust.companyName || cust.name) : "",
+                          party: cust ? (cust.companyName || cust.name) : txFormData.party,
+                        });
+                      }}
+                      className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
+                    >
+                      <option value="">-- Select Customer --</option>
+                      {customers.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.companyName || c.name} ({c.city || "Client"})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                {txFormData.targetAccountType === "DRIVER" && (
+                  <div>
+                    <Label className="text-[11px] font-bold">Select Driver Account</Label>
+                    <select
+                      value={txFormData.driverId}
+                      onChange={(e) => {
+                        const drv = drivers.find((d) => d.id === e.target.value);
+                        setTxFormData({
+                          ...txFormData,
+                          driverId: e.target.value,
+                          driverName: drv ? drv.name : "",
+                          targetAccountId: e.target.value,
+                          targetAccountName: drv ? drv.name : "",
+                          party: drv ? drv.name : txFormData.party,
+                        });
+                      }}
+                      className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
+                    >
+                      <option value="">-- Select Driver --</option>
+                      {drivers.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name} ({d.phone || "Driver"})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Payer Name */}
+            <div className="grid grid-cols-1 gap-3">
               <div>
                 <Label className="text-xs font-bold">Party / Payer Name</Label>
                 <HybridCombobox
@@ -2631,6 +2776,284 @@ function CashBooksContent() {
                   <option value="ONLINE">ONLINE / PETROL CARD</option>
                 </select>
               </div>
+            </div>
+
+            {/* LINKED ACCOUNT TARGET & EXPENSE FOLDER */}
+            <div className="p-3.5 bg-amber-50/60 dark:bg-amber-950/20 rounded-xl border border-amber-200/80 dark:border-amber-900/50 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100">
+                  <ArrowLeftRight className="w-3.5 h-3.5 text-amber-600" />
+                  <span>Route Payment To Account (Auto-Updates Sub-Ledger)</span>
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setStaffModalOpen(true)}
+                  className="h-6 px-2 text-[10px] font-bold text-spd-blue hover:bg-blue-50"
+                >
+                  + Add Staff / Supplier
+                </Button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <Label className="text-[11px] font-bold">Account / Target Type</Label>
+                  <select
+                    value={txFormData.targetAccountType}
+                    onChange={(e) => {
+                      const nextType = e.target.value;
+                      setTxFormData({
+                        ...txFormData,
+                        targetAccountType: nextType,
+                        targetAccountId: "",
+                        targetAccountName: "",
+                        targetCashBookId: "",
+                        expenseFolder: nextType === "CASH_BOOK_TRANSFER" ? "Internal Transfer" : txFormData.expenseFolder,
+                        category: nextType === "CASH_BOOK_TRANSFER" ? "Inter-Cash-Book Transfer" : txFormData.category,
+                      });
+                    }}
+                    className="w-full h-9 rounded-md border border-input bg-background px-2.5 text-xs mt-1 font-medium"
+                  >
+                    {LINKED_ACCOUNT_TYPES.map((t) => (
+                      <option key={t.value} value={t.value}>
+                        {t.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <Label className="text-[11px] font-bold">Expense Folder (For Reports)</Label>
+                  <select
+                    value={txFormData.expenseFolder}
+                    onChange={(e) => setTxFormData({ ...txFormData, expenseFolder: e.target.value })}
+                    className="w-full h-9 rounded-md border border-input bg-background px-2.5 text-xs mt-1 font-medium"
+                  >
+                    <option value="">-- Auto from Category --</option>
+                    {EXPENSE_FOLDERS.map((f) => (
+                      <option key={f} value={f}>
+                        {f}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Contextual Target Selector */}
+              {txFormData.targetAccountType === "DRIVER" && (
+                <div>
+                  <Label className="text-[11px] font-bold">Select Driver Account *</Label>
+                  <select
+                    value={txFormData.targetAccountId}
+                    onChange={(e) => {
+                      const d = drivers.find((x) => x.id === e.target.value);
+                      setTxFormData({
+                        ...txFormData,
+                        targetAccountId: e.target.value,
+                        targetAccountName: d?.name || "",
+                        driverId: e.target.value,
+                        driverName: d?.name || "",
+                        party: d?.name || txFormData.party,
+                      });
+                    }}
+                    className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
+                  >
+                    <option value="">-- Choose Driver --</option>
+                    {drivers.map((d) => (
+                      <option key={d.id} value={d.id}>
+                        {d.name} ({d.phone || "Driver"}) {d.ledgerBalance ? `• Bal: Rs ${Number(d.ledgerBalance).toLocaleString()}` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {txFormData.targetAccountType === "MARKET_VEHICLE" && (
+                <div>
+                  <Label className="text-[11px] font-bold">Select Hired Market Vehicle / Truck *</Label>
+                  <select
+                    value={txFormData.targetAccountId}
+                    onChange={(e) => {
+                      const mv = marketVehicles.find((x) => x.id === e.target.value || x.vehicleNumber === e.target.value);
+                      setTxFormData({
+                        ...txFormData,
+                        targetAccountId: mv?.id || e.target.value,
+                        targetAccountName: mv?.vehicleNumber || "",
+                        vehicleNumber: mv?.vehicleNumber || "",
+                        party: mv?.brokerName || mv?.ownerName || mv?.vehicleNumber || txFormData.party,
+                      });
+                    }}
+                    className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
+                  >
+                    <option value="">-- Choose Market Truck --</option>
+                    {marketVehicles.map((mv) => (
+                      <option key={mv.id || mv.vehicleNumber} value={mv.id || mv.vehicleNumber}>
+                        {mv.vehicleNumber} {mv.brokerName ? `• Broker: ${mv.brokerName}` : ""} (Due: Rs {Number(mv.totalBalanceDue || 0).toLocaleString()})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {txFormData.targetAccountType === "BROKER" && (
+                <div>
+                  <Label className="text-[11px] font-bold">Select / Enter Broker or Agent Name *</Label>
+                  <HybridCombobox
+                    value={txFormData.targetAccountName || txFormData.party}
+                    onChange={(val) => {
+                      const mv = marketVehicles.find((x) => String(x.brokerName || "").toLowerCase() === val.toLowerCase());
+                      setTxFormData({
+                        ...txFormData,
+                        targetAccountName: val,
+                        targetAccountId: mv?.id || "",
+                        party: val,
+                      });
+                    }}
+                    options={Array.from(new Set(marketVehicles.map((m) => m.brokerName).filter(Boolean))).map((b) => ({
+                      value: String(b),
+                      label: String(b),
+                      sublabel: "Broker / Commission Agent",
+                    }))}
+                    className="mt-1"
+                  />
+                </div>
+              )}
+
+              {txFormData.targetAccountType === "COMPANY_VEHICLE_TRIP" && (
+                <div>
+                  <Label className="text-[11px] font-bold">Select Company Vehicle *</Label>
+                  <select
+                    value={txFormData.targetAccountId}
+                    onChange={(e) => {
+                      const v = vehicles.find((x) => x.id === e.target.value);
+                      setTxFormData({
+                        ...txFormData,
+                        targetAccountId: e.target.value,
+                        targetAccountName: v?.vehicleNumber || "",
+                        vehicleId: e.target.value,
+                        vehicleNumber: v?.vehicleNumber || "",
+                      });
+                    }}
+                    className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
+                  >
+                    <option value="">-- Choose Company Truck --</option>
+                    {vehicles.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.vehicleNumber} ({v.vehicleType || "Company Fleet"})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {txFormData.targetAccountType === "STAFF_EMPLOYEE" && (
+                <div>
+                  <Label className="text-[11px] font-bold">Select Staff / Employee *</Label>
+                  <select
+                    value={txFormData.targetAccountId}
+                    onChange={(e) => {
+                      const st = staffList.find((x) => x.id === e.target.value);
+                      setTxFormData({
+                        ...txFormData,
+                        targetAccountId: e.target.value,
+                        targetAccountName: st?.name || "",
+                        party: st?.name || "",
+                      });
+                    }}
+                    className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
+                  >
+                    <option value="">-- Choose Staff Employee --</option>
+                    {staffList.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({s.roleOrCategory || "Staff"}) • Bal: Rs {Number(s.currentBalance || 0).toLocaleString()}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {txFormData.targetAccountType === "SUPPLIER" && (
+                <div>
+                  <Label className="text-[11px] font-bold">Select Supplier / Vendor (Tyres, Pump, Parts) *</Label>
+                  <select
+                    value={txFormData.targetAccountId}
+                    onChange={(e) => {
+                      const sp = suppliers.find((x) => x.id === e.target.value);
+                      setTxFormData({
+                        ...txFormData,
+                        targetAccountId: e.target.value,
+                        targetAccountName: sp?.name || "",
+                        party: sp?.name || "",
+                      });
+                    }}
+                    className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
+                  >
+                    <option value="">-- Choose Supplier / Vendor --</option>
+                    {suppliers.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} ({s.roleOrCategory || "Vendor"}) • Bal: Rs {Number(s.currentBalance || 0).toLocaleString()}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {txFormData.targetAccountType === "CUSTOMER" && (
+                <div>
+                  <Label className="text-[11px] font-bold">Select Customer Refund / Adjustment *</Label>
+                  <select
+                    value={txFormData.targetAccountId}
+                    onChange={(e) => {
+                      const c = customers.find((x) => x.id === e.target.value);
+                      setTxFormData({
+                        ...txFormData,
+                        targetAccountId: e.target.value,
+                        targetAccountName: c ? (c.companyName || c.name) : "",
+                        customerId: e.target.value,
+                        party: c ? (c.companyName || c.name) : "",
+                      });
+                    }}
+                    className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
+                  >
+                    <option value="">-- Choose Customer --</option>
+                    {customers.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.companyName || c.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              {txFormData.targetAccountType === "CASH_BOOK_TRANSFER" && (
+                <div>
+                  <Label className="text-[11px] font-bold text-spd-blue">Destination Cash Book (Receives Cash IN automatically) *</Label>
+                  <select
+                    value={txFormData.targetCashBookId}
+                    onChange={(e) => {
+                      const b = cashBooks.find((x) => x.id === e.target.value);
+                      setTxFormData({
+                        ...txFormData,
+                        targetCashBookId: e.target.value,
+                        targetAccountId: e.target.value,
+                        targetAccountName: b?.name || "",
+                        party: b?.name || "",
+                      });
+                    }}
+                    className="w-full h-9 rounded-md border border-blue-300 bg-background px-3 text-xs mt-1 font-bold"
+                  >
+                    <option value="">-- Select Destination Cash Book --</option>
+                    {cashBooks
+                      .filter((b) => b.id !== selectedBook?.id)
+                      .map((b) => (
+                        <option key={b.id} value={b.id}>
+                          {b.name} ({b.city}) — Bal: Rs {Number(b.currentBalance || 0).toLocaleString()}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              )}
             </div>
 
             {/* TRANSPORT LINKING SECTION */}
@@ -3246,6 +3669,133 @@ function CashBooksContent() {
               </DialogFooter>
             </div>
           )}
+        </DialogContent>
+      </Dialog>
+
+      {/* MODAL: STAFF EMPLOYEES & SUPPLIERS DIRECTORY */}
+      <Dialog open={staffModalOpen} onOpenChange={setStaffModalOpen}>
+        <DialogContent className="sm:max-w-[680px] max-h-[90vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-base font-black">
+              <Users className="w-5 h-5 text-emerald-600" />
+              Office Staff &amp; Vendor / Supplier Accounts
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              Add employees (munshi, supervisor, office boy) or regular vendors (tyre shop, diesel pump, workshop) so any Cash Book can pay &amp; track their ledgers directly.
+            </DialogDescription>
+          </DialogHeader>
+
+          <form onSubmit={handleSaveStaffOrSupplier} className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 border space-y-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div>
+                <Label className="text-[11px] font-bold">Account Kind</Label>
+                <select
+                  value={staffForm.kind}
+                  onChange={(e) => setStaffForm({ ...staffForm, kind: e.target.value as any })}
+                  className="w-full h-9 rounded-md border border-input bg-background px-2 text-xs mt-1 font-bold"
+                >
+                  <option value="STAFF">Office Staff / Employee</option>
+                  <option value="SUPPLIER">Supplier / Shop / Pump</option>
+                </select>
+              </div>
+              <div className="col-span-2">
+                <Label className="text-[11px] font-bold">Full Name / Shop Name *</Label>
+                <Input
+                  required
+                  value={staffForm.name}
+                  onChange={(e) => setStaffForm({ ...staffForm, name: e.target.value })}
+                  className="h-9 text-xs mt-1"
+                />
+              </div>
+              <div>
+                <Label className="text-[11px] font-bold">Phone</Label>
+                <Input
+                  value={staffForm.phone}
+                  onChange={(e) => setStaffForm({ ...staffForm, phone: e.target.value })}
+                  className="h-9 text-xs mt-1"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              <div>
+                <Label className="text-[11px] font-bold">Role / Category</Label>
+                <Input
+                  value={staffForm.roleOrCategory}
+                  onChange={(e) => setStaffForm({ ...staffForm, roleOrCategory: e.target.value })}
+                  placeholder={staffForm.kind === "STAFF" ? "Supervisor / Clerk" : "Tyres / Fuel / Workshop"}
+                  className="h-9 text-xs mt-1"
+                />
+              </div>
+              <div>
+                <Label className="text-[11px] font-bold">City</Label>
+                <Input
+                  value={staffForm.city}
+                  onChange={(e) => setStaffForm({ ...staffForm, city: e.target.value })}
+                  className="h-9 text-xs mt-1"
+                />
+              </div>
+              <div>
+                <Label className="text-[11px] font-bold">Opening Payable (Rs)</Label>
+                <Input
+                  type="number"
+                  value={staffForm.openingBalance}
+                  onChange={(e) => setStaffForm({ ...staffForm, openingBalance: e.target.value })}
+                  className="h-9 text-xs mt-1 font-mono"
+                />
+              </div>
+              <div className="flex items-end">
+                <Button type="submit" disabled={savingStaff} className="w-full h-9 text-xs font-bold bg-spd-blue hover:bg-blue-800 text-white rounded-lg">
+                  {savingStaff ? <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" /> : <Plus className="w-3.5 h-3.5 mr-1" />}
+                  Add Account
+                </Button>
+              </div>
+            </div>
+          </form>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-2">
+            <div className="border rounded-xl p-3 space-y-2">
+              <h4 className="text-xs font-black uppercase text-slate-500">Staff Employees ({staffList.length})</h4>
+              {staffList.length === 0 ? (
+                <p className="text-xs text-muted-foreground">No staff members added yet.</p>
+              ) : (
+                <div className="space-y-1.5 max-h-56 overflow-y-auto">
+                  {staffList.map((s: any) => (
+                    <div key={s.id} className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border text-xs flex items-center justify-between">
+                      <div>
+                        <p className="font-bold">{s.name}</p>
+                        <p className="text-[10px] text-muted-foreground">{s.roleOrCategory} • {s.phone || s.city}</p>
+                      </div>
+                      <span className="font-mono font-bold text-slate-700 dark:text-slate-200">
+                        Rs {Number(s.currentBalance || 0).toLocaleString()}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="border rounded-xl p-3 space-y-2">
+              <h4 className="text-xs font-black uppercase text-slate-500">Suppliers / Vendors ({suppliers.length})</h4>
+              {suppliers.length === 0 ? (
+                <p className="text-xs text-muted-foreground">No suppliers/vendors added yet.</p>
+              ) : (
+                <div className="space-y-1.5 max-h-56 overflow-y-auto">
+                  {suppliers.map((s: any) => (
+                    <div key={s.id} className="p-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border text-xs flex items-center justify-between">
+                      <div>
+                        <p className="font-bold">{s.name}</p>
+                        <p className="text-[10px] text-muted-foreground">{s.roleOrCategory} • {s.phone || s.city}</p>
+                      </div>
+                      <span className="font-mono font-bold text-slate-700 dark:text-slate-200">
+                        Rs {Number(s.currentBalance || 0).toLocaleString()}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
         </DialogContent>
       </Dialog>
     </div>
