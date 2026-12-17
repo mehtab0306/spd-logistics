@@ -293,17 +293,21 @@ export async function GET(request: Request) {
       // Cash Book Customer receipts (skip internal transfers!)
       for (const ctx of Array.isArray(cashTxs) ? cashTxs : []) {
         if (!ctx || ctx.isDeleted || ctx.isInternalTransfer) continue;
-        if (ctx.txType !== 'CREDIT' && ctx.type !== 'CREDIT' && ctx.type !== 'IN') continue;
-        const pIdMatch = ctx.linkedAccountId && custId && String(ctx.linkedAccountId) === String(custId);
-        const pNameMatch = uniqueNames.includes(normName(ctx.linkedAccountName || ctx.accountPerson));
+        const credAmt = Number(ctx.credit ?? (ctx.type === 'IN' || ctx.txType === 'CREDIT' ? ctx.amount : 0)) || 0;
+        if (credAmt <= 0) continue;
+        const pIdMatch =
+          custId &&
+          (String(ctx.customerId || '') === String(custId) ||
+            String(ctx.targetAccountId || '') === String(custId) ||
+            String(ctx.linkedAccountId || '') === String(custId));
+        const pNameMatch = uniqueNames.includes(
+          normName(ctx.linkedAccountName || ctx.targetAccountName || ctx.party || ctx.accountPerson)
+        );
         if (!pIdMatch && !pNameMatch) continue;
 
         const key = String(ctx.id || ctx.voucherNumber);
         if (postedPaymentKeys.has(key)) continue;
         postedPaymentKeys.add(key);
-
-        const amt = Number(ctx.amount) || 0;
-        if (amt <= 0) continue;
 
         transactions.push({
           id: `cash-${ctx.id}`,
@@ -312,13 +316,13 @@ export async function GET(request: Request) {
           biltyNumber: ctx.biltyNumber || '-',
           orderNumber: '-',
           blNumber: '-',
-          goodsSummary: `Cash Book (${ctx.bookName || 'Cash'}) — ${ctx.description || 'Payment Received'}`,
+          goodsSummary: `Cash Book (${ctx.cashBookName || ctx.bookName || 'Cash'}) — ${ctx.description || 'Payment Received'}`,
           hasSalesTax: false,
           freight: 0,
           tax: 0,
-          total: amt,
+          total: credAmt,
           debit: 0,
-          credit: amt,
+          credit: credAmt,
           balance: 0,
           rowStatus: 'Clear',
           source: 'CASH_BOOK',

@@ -605,8 +605,8 @@ export default function AdminDashboard() {
                   <Wallet className="w-5 h-5" />
                 </div>
                 <div>
-                  <p className="text-xs font-bold text-slate-900 dark:text-white">Cash Books</p>
-                  <p className="text-[10px] text-slate-400">LHR & KHI books</p>
+                  <p className="text-xs font-bold text-slate-900 dark:text-white">Cashbooks</p>
+                  <p className="text-[10px] text-slate-400">LHR &amp; KHI books</p>
                 </div>
               </div>
             </Link>

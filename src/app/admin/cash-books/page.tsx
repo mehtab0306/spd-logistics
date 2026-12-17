@@ -48,10 +48,15 @@ import {
   X,
   CreditCard,
   ChevronRight,
+  ChevronLeft,
   Paperclip,
   ArrowLeftRight,
   FolderKanban,
   Users,
+  Eye,
+  EyeOff,
+  History,
+  ShieldAlert,
 } from "lucide-react";
 import { formatCurrency, formatDate, cn } from "@/lib/utils";
 import { useSmartHighlight } from "@/hooks/use-smart-highlight";
@@ -76,6 +81,24 @@ interface CashBookItem {
   balance?: number;
   transactionCount: number;
   status: string;
+  previousMonthBalance?: number;
+  monthCashIn?: number;
+  monthCashOut?: number;
+  monthClosingBalance?: number;
+  monthOperatingIn?: number;
+  monthOperatingOut?: number;
+  monthEntryCount?: number;
+  hasIncompleteDates?: boolean;
+  month?: string;
+  nextVoucherNumber?: number;
+}
+
+interface TransactionAuditEntry {
+  editedAt: string;
+  editedBy: string;
+  editReason?: string;
+  previous: Record<string, any>;
+  updated: Record<string, any>;
 }
 
 interface TransactionItem {
@@ -83,6 +106,7 @@ interface TransactionItem {
   cashBookId: string;
   date: string;
   voucherNumber?: string;
+  supplierBillNumber?: string;
   description: string;
   category?: string;
   expenseFolder?: string;
@@ -110,14 +134,65 @@ interface TransactionItem {
   biltyId?: string;
   biltyNumber?: string;
   bilty?: { id: string; biltyNumber: string; origin?: string; destination?: string };
+  invoiceId?: string;
+  invoiceNumber?: string;
   challanId?: string;
   challanNumber?: string;
   challan?: { id: string; challanNumber: string; truckNumber?: string };
   route?: string;
   attachment?: string;
+  createdAt?: string;
+  updatedAt?: string;
+  editedBy?: string;
+  auditTrail?: TransactionAuditEntry[];
 }
 
-const CASH_IN_CATEGORIES = [
+function getKarachiMonthString(date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Karachi",
+      year: "numeric",
+      month: "2-digit",
+    }).format(date).slice(0, 7);
+  } catch {
+    return new Date().toISOString().slice(0, 7);
+  }
+}
+
+function getKarachiTodayString(date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Karachi",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(date);
+  } catch {
+    return new Date().toISOString().slice(0, 10);
+  }
+}
+
+function shiftMonthString(ym: string, delta: number): string {
+  const [yStr, mStr] = ym.split("-");
+  const y = parseInt(yStr, 10) || new Date().getFullYear();
+  const m = parseInt(mStr, 10) || 1;
+  const dt = new Date(Date.UTC(y, m - 1 + delta, 1));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+function formatMonthLabel(ym: string): string {
+  const [yStr, mStr] = ym.split("-");
+  const y = parseInt(yStr, 10);
+  const m = parseInt(mStr, 10);
+  if (!y || !m) return ym;
+  return new Date(Date.UTC(y, m - 1, 15)).toLocaleDateString("en-US", {
+    month: "long",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+}
+
+const DEFAULT_CASH_IN_CATEGORIES = [
   "Freight Collection",
   "Customer Payment",
   "Bank Withdrawal",
@@ -129,7 +204,7 @@ const CASH_IN_CATEGORIES = [
   "Other Income",
 ];
 
-const CASH_OUT_CATEGORIES = [
+const DEFAULT_CASH_OUT_CATEGORIES = [
   "Diesel / Fuel",
   "Driver Advance / Trip Expense",
   "Driver Salary",
@@ -151,6 +226,13 @@ const CASH_OUT_CATEGORIES = [
   "Toll & Tax / Chungi",
   "Bank Deposit",
   "Other Operational Expense",
+];
+
+const DEFAULT_PAYMENT_MODES = [
+  "CASH",
+  "BANK TRANSFER",
+  "CHEQUE",
+  "ONLINE / JAZZCASH / EASYPAISA",
 ];
 
 const EXPENSE_FOLDERS = [
@@ -184,7 +266,7 @@ export default function CashBooksPage() {
   return (
     <Suspense fallback={
       <div className="p-4">
-        <LogisticsTableSkeleton rows={6} subtitle="Loading Cash Books & Accounts Ledger..." />
+        <LogisticsTableSkeleton rows={6} subtitle="Loading Cashbooks & Accounts Ledger..." />
       </div>
     }>
       <CashBooksContent />
@@ -207,16 +289,67 @@ function CashBooksContent() {
   const [transactions, setTransactions] = useState<TransactionItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [txLoading, setTxLoading] = useState(false);
+  const [apiLoadError, setApiLoadError] = useState<string | null>(null);
+  const [txLoadError, setTxLoadError] = useState<string | null>(null);
+
+  // Outer dashboard month selector & archive toggle
+  const [selectedMonth, setSelectedMonth] = useState<string>(() => getKarachiMonthString());
+  const [includeArchived, setIncludeArchived] = useState<boolean>(false);
+
+  // Persisted Custom Categories & Payment Modes
+  const [customOptions, setCustomOptions] = useState<{
+    cashInCategories: string[];
+    cashOutCategories: string[];
+    paymentModes: string[];
+  }>({
+    cashInCategories: [],
+    cashOutCategories: [],
+    paymentModes: [],
+  });
+  const [addOptionModal, setAddOptionModal] = useState<{
+    open: boolean;
+    optionType: "cashInCategory" | "cashOutCategory" | "paymentMode";
+    value: string;
+    saving: boolean;
+  }>({
+    open: false,
+    optionType: "cashOutCategory",
+    value: "",
+    saving: false,
+  });
+
+  const allCashInCategories = useMemo(
+    () => Array.from(new Set([...DEFAULT_CASH_IN_CATEGORIES, ...customOptions.cashInCategories])),
+    [customOptions.cashInCategories]
+  );
+  const allCashOutCategories = useMemo(
+    () => Array.from(new Set([...DEFAULT_CASH_OUT_CATEGORIES, ...customOptions.cashOutCategories])),
+    [customOptions.cashOutCategories]
+  );
+  const allPaymentModes = useMemo(
+    () => Array.from(new Set([...DEFAULT_PAYMENT_MODES, ...customOptions.paymentModes])),
+    [customOptions.paymentModes]
+  );
 
   // Reference data for transport & account linking
   const [vehicles, setVehicles] = useState<any[]>([]);
   const [marketVehicles, setMarketVehicles] = useState<any[]>([]);
   const [drivers, setDrivers] = useState<any[]>([]);
   const [customers, setCustomers] = useState<any[]>([]);
+  const [customerLoadError, setCustomerLoadError] = useState<string | null>(null);
   const [staffList, setStaffList] = useState<any[]>([]);
   const [suppliers, setSuppliers] = useState<any[]>([]);
   const [challans, setChallans] = useState<any[]>([]);
   const [bilties, setBilties] = useState<any[]>([]);
+
+  // Dependent Challan Bilties (Cash OUT) & Customer Bills (Cash IN)
+  const [challanBilties, setChallanBilties] = useState<any[]>([]);
+  const [challanBiltiesLoading, setChallanBiltiesLoading] = useState(false);
+  const [challanBiltiesError, setChallanBiltiesError] = useState<string | null>(null);
+  const [customerBills, setCustomerBills] = useState<any[]>([]);
+  const [customerBillsLoading, setCustomerBillsLoading] = useState(false);
+  const [customerBillsError, setCustomerBillsError] = useState<string | null>(null);
+  const [showTransportOverride, setShowTransportOverride] = useState(false);
 
   // Search & Filter state
   const [search, setSearch] = useState("");
@@ -256,9 +389,40 @@ function CashBooksContent() {
   const [deleteBookOpen, setDeleteBookOpen] = useState(false);
   const [deletingBook, setDeletingBook] = useState(false);
   const [deleteBookPassword, setDeleteBookPassword] = useState("");
+  const [showDeleteBookPassword, setShowDeleteBookPassword] = useState(false);
   const [deleteBookPasswordError, setDeleteBookPasswordError] = useState("");
+  const [deleteBookHasTransactions, setDeleteBookHasTransactions] = useState<number | null>(null);
+
+  // Full Entry View (Eye) & Password-Protected Edit Transaction Modals
+  const [viewTx, setViewTx] = useState<TransactionItem | null>(null);
+  const [editTx, setEditTx] = useState<TransactionItem | null>(null);
+  const [editTxForm, setEditTxForm] = useState({
+    date: "",
+    amount: "",
+    category: "",
+    expenseFolder: "",
+    paymentMethod: "CASH",
+    supplierBillNumber: "",
+    party: "",
+    description: "",
+    notes: "",
+    vehicleNumber: "",
+    driverName: "",
+    challanNumber: "",
+    biltyNumber: "",
+    invoiceNumber: "",
+    route: "",
+    editReason: "",
+    adminPassword: "",
+  });
+  const [showEditPassword, setShowEditPassword] = useState(false);
+  const [editTxError, setEditTxError] = useState("");
+  const [savingEditTx, setSavingEditTx] = useState(false);
+
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const amountInputRef = useRef<HTMLInputElement | null>(null);
+  const submitLockRef = useRef(false);
 
   // Form states
   const [newBookData, setNewBookData] = useState({
@@ -271,7 +435,7 @@ function CashBooksContent() {
   });
 
   const initialTxState = {
-    date: new Date().toISOString().slice(0, 10),
+    date: getKarachiTodayString(),
     amount: "",
     category: "",
     expenseFolder: "",
@@ -279,6 +443,7 @@ function CashBooksContent() {
     description: "",
     paymentMethod: "CASH",
     voucherNumber: "",
+    supplierBillNumber: "",
     notes: "",
     targetAccountType: "NONE",
     targetAccountId: "",
@@ -291,6 +456,8 @@ function CashBooksContent() {
     driverName: "",
     biltyId: "",
     biltyNumber: "",
+    invoiceId: "",
+    invoiceNumber: "",
     challanId: "",
     challanNumber: "",
     route: "",
@@ -315,7 +482,7 @@ function CashBooksContent() {
   // Smart highlight hook
   const { highlightClass } = useSmartHighlight(transactions);
 
-  // 1. Initial Load of Cash Books and Dropdown data with Real-time synchronization
+  // 1. Initial Load of Cashbooks and Dropdown data with Real-time synchronization
   useEffect(() => {
     fetchCashBooks();
     fetchDropdownData();
@@ -350,7 +517,7 @@ function CashBooksContent() {
     }
 
     return () => window.removeEventListener("focus", handleFocus);
-  }, []);
+  }, [selectedMonth, includeArchived]);
 
   // 2. Respond to bookIdParam when books are loaded
   useEffect(() => {
@@ -369,82 +536,66 @@ function CashBooksContent() {
     }
   }, [selectedBook?.id, categoryFilter, expenseFolderFilter, typeFilter, startDate, endDate]);
 
+  // Helper: Clear legacy stale localStorage cache so deleted Cashbooks never resurrect
+  useEffect(() => {
+    try {
+      localStorage.removeItem("spd_cash_books");
+    } catch {}
+  }, []);
+
   const fetchCashBooks = async () => {
     try {
       setLoading(true);
-      let localBooks: CashBookItem[] = [];
-      try {
-        const stored = localStorage.getItem("spd_cash_books");
-        if (stored) {
-          const parsed = JSON.parse(stored);
-          if (Array.isArray(parsed)) localBooks = parsed;
-        }
-      } catch {}
+      setApiLoadError(null);
+      const params = new URLSearchParams({ month: selectedMonth });
+      if (includeArchived) params.append("includeArchived", "1");
 
-      const res = await fetch("/api/admin/cash-books");
+      const res = await fetch(`/api/admin/cash-books?${params.toString()}`, {
+        cache: "no-store",
+        headers: { "Cache-Control": "no-store" },
+      });
       const data = await res.json();
-      let activeBooks: CashBookItem[] = [];
-
-      if (data.success && Array.isArray(data.data)) {
-        activeBooks = data.data.filter((b: any) => b.status !== "DELETED");
+      if (!res.ok || !data.success || !Array.isArray(data.data)) {
+        throw new Error(data.error || "Failed to load Cashbooks from server");
       }
 
-      // Merge active from server (authoritative) and localBooks, deduplicating by ID AND normalized Name
-      const combined: CashBookItem[] = [];
-      const seenIds = new Set<string>();
-      const seenNames = new Set<string>();
-
-      for (const b of activeBooks) {
-        if (!b || !b.id || !b.name) continue;
-        const idKey = String(b.id).trim().toLowerCase();
-        const nameKey = String(b.name).trim().toLowerCase();
-        if (seenIds.has(idKey) || seenNames.has(nameKey)) continue;
-        seenIds.add(idKey);
-        seenNames.add(nameKey);
-        combined.push(b);
-      }
-
-      for (const b of localBooks) {
-        if (!b || !b.id || !b.name) continue;
-        const idKey = String(b.id).trim().toLowerCase();
-        const nameKey = String(b.name).trim().toLowerCase();
-        if (seenIds.has(idKey) || seenNames.has(nameKey)) continue;
-        seenIds.add(idKey);
-        seenNames.add(nameKey);
-        combined.push(b);
-      }
-
-      if (combined.length > 0) {
-        setCashBooks(combined);
-        try {
-          localStorage.setItem("spd_cash_books", JSON.stringify(combined));
-        } catch {}
-
-        // Retain current selection or honor bookIdParam, otherwise null to show All Cash Books cards first (PDF Page 38)
-        setSelectedBook((prev) => {
-          if (bookIdParam) {
-            const paramMatch = combined.find((b: any) => b.id === bookIdParam);
-            if (paramMatch) return paramMatch;
-          }
-          if (prev) {
-            const currentMatch = combined.find((b: any) => b.id === prev.id);
-            if (currentMatch) return currentMatch;
-          }
-          return null;
+      if (data.customOptions) {
+        setCustomOptions({
+          cashInCategories: Array.isArray(data.customOptions.cashInCategories) ? data.customOptions.cashInCategories : [],
+          cashOutCategories: Array.isArray(data.customOptions.cashOutCategories) ? data.customOptions.cashOutCategories : [],
+          paymentModes: Array.isArray(data.customOptions.paymentModes) ? data.customOptions.paymentModes : [],
         });
       }
-    } catch (err) {
-      console.error("Error fetching cash books:", err);
-      try {
-        const stored = localStorage.getItem("spd_cash_books");
-        if (stored) {
-          const parsed = JSON.parse(stored);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            setCashBooks(parsed);
-            setSelectedBook((prev) => prev || parsed[0]);
-          }
+
+      // Authoritative backend list only (no stale localStorage resurrection)
+      const activeBooks: CashBookItem[] = [];
+      const seenIds = new Set<string>();
+      for (const b of data.data) {
+        if (!b || !b.id || !b.name) continue;
+        if (String(b.status).toUpperCase() === "DELETED") continue;
+        const idKey = String(b.id).trim().toLowerCase();
+        if (seenIds.has(idKey)) continue;
+        seenIds.add(idKey);
+        activeBooks.push(b);
+      }
+
+      setCashBooks(activeBooks);
+
+      setSelectedBook((prev) => {
+        if (bookIdParam) {
+          const paramMatch = activeBooks.find((b) => b.id === bookIdParam);
+          if (paramMatch) return paramMatch;
         }
-      } catch {}
+        if (prev) {
+          const currentMatch = activeBooks.find((b) => b.id === prev.id);
+          if (currentMatch) return currentMatch;
+        }
+        return null;
+      });
+    } catch (err: any) {
+      console.error("Error fetching cash books:", err);
+      setApiLoadError(err?.message || "Unable to fetch Cashbooks from database");
+      toast.error(err?.message || "Failed to load Cashbooks");
     } finally {
       setLoading(false);
     }
@@ -453,34 +604,53 @@ function CashBooksContent() {
   const fetchTransactions = async (bookId: string) => {
     try {
       setTxLoading(true);
-      const params = new URLSearchParams({ cashBookId: bookId });
+      setTxLoadError(null);
+      const params = new URLSearchParams({ cashBookId: bookId, month: selectedMonth });
       if (categoryFilter !== "ALL") params.append("category", categoryFilter);
       if (expenseFolderFilter !== "ALL") params.append("expenseFolder", expenseFolderFilter);
       if (typeFilter !== "ALL") params.append("type", typeFilter);
       if (startDate) params.append("startDate", startDate);
       if (endDate) params.append("endDate", endDate);
 
-      const res = await fetch(`/api/admin/cash-books?${params.toString()}`, { cache: "no-store" });
+      const res = await fetch(`/api/admin/cash-books?${params.toString()}`, {
+        cache: "no-store",
+        headers: { "Cache-Control": "no-store" },
+      });
       const data = await res.json();
-      if (data.success && data.data) {
-        const apiTxs = data.data.transactions || [];
-        const finalTxs = [...apiTxs].sort(
-          (a, b) => new Date(b.date || b.createdAt || 0).getTime() - new Date(a.date || a.createdAt || 0).getTime()
-        );
-        setTransactions(finalTxs);
-        setSelectedBook((prev) => {
-          if (!prev) return null;
-          return {
-            ...prev,
-            totalCredits: data.data.totalCredits ?? prev.totalCredits,
-            totalDebits: data.data.totalDebits ?? prev.totalDebits,
-            currentBalance: data.data.currentBalance ?? prev.currentBalance,
-            transactionCount: data.data.totalTransactionCount ?? finalTxs.length,
-          };
+      if (!res.ok || !data.success || !data.data) {
+        throw new Error(data.error || "Failed to load Cashbook ledger entries");
+      }
+
+      if (data.customOptions) {
+        setCustomOptions({
+          cashInCategories: Array.isArray(data.customOptions.cashInCategories) ? data.customOptions.cashInCategories : [],
+          cashOutCategories: Array.isArray(data.customOptions.cashOutCategories) ? data.customOptions.cashOutCategories : [],
+          paymentModes: Array.isArray(data.customOptions.paymentModes) ? data.customOptions.paymentModes : [],
         });
       }
-    } catch (err) {
+
+      const apiTxs: TransactionItem[] = Array.isArray(data.data.transactions) ? data.data.transactions : [];
+      setTransactions(apiTxs);
+      setSelectedBook((prev) => {
+        if (!prev || prev.id !== bookId) return prev;
+        return {
+          ...prev,
+          totalCredits: data.data.totalCredits ?? prev.totalCredits,
+          totalDebits: data.data.totalDebits ?? prev.totalDebits,
+          currentBalance: data.data.currentBalance ?? prev.currentBalance,
+          transactionCount: data.data.totalTransactionCount ?? apiTxs.length,
+          nextVoucherNumber: data.data.nextVoucherNumber ?? prev.nextVoucherNumber,
+          previousMonthBalance: data.data.monthlySummary?.previousMonthBalance ?? prev.previousMonthBalance,
+          monthCashIn: data.data.monthlySummary?.monthCashIn ?? prev.monthCashIn,
+          monthCashOut: data.data.monthlySummary?.monthCashOut ?? prev.monthCashOut,
+          monthClosingBalance: data.data.monthlySummary?.monthClosingBalance ?? prev.monthClosingBalance,
+          hasIncompleteDates: data.data.monthlySummary?.hasIncompleteDates ?? prev.hasIncompleteDates,
+        };
+      });
+    } catch (err: any) {
       console.error("Error fetching transactions:", err);
+      setTxLoadError(err?.message || "Failed to load ledger entries. Balances are not displayed as zero.");
+      toast.error(err?.message || "Failed to load ledger transactions");
     } finally {
       setTxLoading(false);
     }
@@ -488,30 +658,137 @@ function CashBooksContent() {
 
   const fetchDropdownData = async () => {
     try {
+      setCustomerLoadError(null);
       const [vRes, mvRes, dRes, cRes, ssRes, chRes, bRes] = await Promise.allSettled([
-        fetch("/api/admin/vehicles").then((r) => r.json()),
-        fetch("/api/admin/market-vehicles").then((r) => r.json()),
-        fetch("/api/admin/drivers").then((r) => r.json()),
-        fetch("/api/admin/customers").then((r) => r.json()),
-        fetch("/api/admin/staff-suppliers").then((r) => r.json()),
-        fetch("/api/admin/challan").then((r) => r.json()),
-        fetch("/api/admin/bilty").then((r) => r.json()),
+        fetch("/api/admin/vehicles", { cache: "no-store" }).then((r) => r.json()),
+        fetch("/api/admin/market-vehicles", { cache: "no-store" }).then((r) => r.json()),
+        fetch("/api/admin/drivers", { cache: "no-store" }).then((r) => r.json()),
+        fetch("/api/admin/customers?limit=500", { cache: "no-store" }).then((r) => r.json()),
+        fetch("/api/admin/staff-suppliers", { cache: "no-store" }).then((r) => r.json()),
+        fetch("/api/admin/challan?limit=200", { cache: "no-store" }).then((r) => r.json()),
+        fetch("/api/admin/bilty?limit=200", { cache: "no-store" }).then((r) => r.json()),
       ]);
 
-      if (vRes.status === "fulfilled" && vRes.value?.vehicles) setVehicles(vRes.value.vehicles);
-      if (mvRes.status === "fulfilled" && Array.isArray(mvRes.value?.marketVehicles)) {
-        setMarketVehicles(mvRes.value.marketVehicles);
+      if (vRes.status === "fulfilled" && (Array.isArray(vRes.value?.vehicles) || Array.isArray(vRes.value?.data))) {
+        setVehicles(vRes.value.vehicles || vRes.value.data || []);
       }
-      if (dRes.status === "fulfilled" && dRes.value?.drivers) setDrivers(dRes.value.drivers);
-      if (cRes.status === "fulfilled" && cRes.value?.customers) setCustomers(cRes.value.customers);
+      if (mvRes.status === "fulfilled" && (Array.isArray(mvRes.value?.marketVehicles) || Array.isArray(mvRes.value?.data))) {
+        setMarketVehicles(mvRes.value.marketVehicles || mvRes.value.data || []);
+      }
+      if (dRes.status === "fulfilled" && (Array.isArray(dRes.value?.drivers) || Array.isArray(dRes.value?.data))) {
+        setDrivers(dRes.value.drivers || dRes.value.data || []);
+      }
+      if (cRes.status === "fulfilled" && cRes.value?.success !== false) {
+        const custList = cRes.value?.data || cRes.value?.customers || [];
+        setCustomers(Array.isArray(custList) ? custList : []);
+      } else {
+        setCustomerLoadError("Failed to load active customers from database.");
+      }
       if (ssRes.status === "fulfilled") {
         if (Array.isArray(ssRes.value?.staff)) setStaffList(ssRes.value.staff);
         if (Array.isArray(ssRes.value?.suppliers)) setSuppliers(ssRes.value.suppliers);
       }
-      if (chRes.status === "fulfilled" && chRes.value?.challans) setChallans(chRes.value.challans);
-      if (bRes.status === "fulfilled" && bRes.value?.consignments) setBilties(bRes.value.consignments);
-    } catch (err) {
+      if (chRes.status === "fulfilled" && (Array.isArray(chRes.value?.challans) || Array.isArray(chRes.value?.data))) {
+        setChallans(chRes.value.challans || chRes.value.data || []);
+      }
+      if (bRes.status === "fulfilled" && (Array.isArray(bRes.value?.consignments) || Array.isArray(bRes.value?.data))) {
+        setBilties(bRes.value.consignments || bRes.value.data || []);
+      }
+    } catch (err: any) {
       console.warn("Dropdown data load warning:", err);
+      setCustomerLoadError(err?.message || "Failed to load dropdown lists.");
+    }
+  };
+
+  // Load Bilties linked to selected Challan (strict dependent lookup)
+  const loadChallanBilties = async (challanId: string) => {
+    if (!challanId) {
+      setChallanBilties([]);
+      setChallanBiltiesError(null);
+      return;
+    }
+    try {
+      setChallanBiltiesLoading(true);
+      setChallanBiltiesError(null);
+      const res = await fetch(`/api/admin/cash-books?challanBilties=1&challanId=${encodeURIComponent(challanId)}`, {
+        cache: "no-store",
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || "Failed to load Challan Bilties");
+      }
+      setChallanBilties(Array.isArray(data.data) ? data.data : []);
+    } catch (err: any) {
+      setChallanBilties([]);
+      setChallanBiltiesError(err?.message || "Error loading Bilties for selected Challan");
+    } finally {
+      setChallanBiltiesLoading(false);
+    }
+  };
+
+  // Load Customer's genuine Bilties & Invoices for Cash IN receipt linking
+  const loadCustomerBills = async (customerId: string) => {
+    if (!customerId) {
+      setCustomerBills([]);
+      setCustomerBillsError(null);
+      return;
+    }
+    try {
+      setCustomerBillsLoading(true);
+      setCustomerBillsError(null);
+      const res = await fetch(`/api/admin/cash-books?customerBills=1&customerId=${encodeURIComponent(customerId)}`, {
+        cache: "no-store",
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || "Failed to load customer invoices/Bilties");
+      }
+      setCustomerBills(Array.isArray(data.data) ? data.data : []);
+    } catch (err: any) {
+      setCustomerBills([]);
+      setCustomerBillsError(err?.message || "Error loading customer unpaid Bilties");
+    } finally {
+      setCustomerBillsLoading(false);
+    }
+  };
+
+  // Save custom Cash IN/OUT Category or Payment Mode persistently
+  const handleAddCustomOption = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const val = addOptionModal.value.trim();
+    if (!val) return;
+    try {
+      setAddOptionModal((prev) => ({ ...prev, saving: true }));
+      const res = await fetch("/api/admin/cash-books", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "ADD_CUSTOM_OPTION",
+          optionType: addOptionModal.optionType,
+          value: val,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || "Failed to save custom option");
+      }
+      if (data.customOptions) {
+        setCustomOptions({
+          cashInCategories: Array.isArray(data.customOptions.cashInCategories) ? data.customOptions.cashInCategories : [],
+          cashOutCategories: Array.isArray(data.customOptions.cashOutCategories) ? data.customOptions.cashOutCategories : [],
+          paymentModes: Array.isArray(data.customOptions.paymentModes) ? data.customOptions.paymentModes : [],
+        });
+      }
+      if (addOptionModal.optionType === "paymentMode") {
+        setTxFormData((prev) => ({ ...prev, paymentMethod: val.toUpperCase() }));
+      } else {
+        setTxFormData((prev) => ({ ...prev, category: val }));
+      }
+      toast.success(data.message || `Added "${val}"`);
+      setAddOptionModal({ open: false, optionType: "cashOutCategory", value: "", saving: false });
+    } catch (err: any) {
+      toast.error(err?.message || "Failed to save custom option");
+      setAddOptionModal((prev) => ({ ...prev, saving: false }));
     }
   };
 
@@ -557,6 +834,8 @@ function CashBooksContent() {
         t.party?.toLowerCase().includes(q) ||
         t.accountPerson?.toLowerCase().includes(q) ||
         t.voucherNumber?.toLowerCase().includes(q) ||
+        t.supplierBillNumber?.toLowerCase().includes(q) ||
+        t.invoiceNumber?.toLowerCase().includes(q) ||
         t.category?.toLowerCase().includes(q) ||
         t.vehicleNumber?.toLowerCase().includes(q) ||
         t.driverName?.toLowerCase().includes(q) ||
@@ -569,8 +848,12 @@ function CashBooksContent() {
 
   // Open Cash IN Modal
   const openCashIn = () => {
+    setCustomerBills([]);
+    setCustomerBillsError(null);
+    setChallanBilties([]);
     setTxFormData({
       ...initialTxState,
+      date: getKarachiTodayString(),
       category: "Freight Collection",
       expenseFolder: "Customer / Freight Receipt",
       targetAccountType: "CUSTOMER",
@@ -581,21 +864,29 @@ function CashBooksContent() {
 
   // Open Cash OUT Modal
   const openCashOut = () => {
+    setChallanBilties([]);
+    setChallanBiltiesError(null);
+    setShowTransportOverride(false);
     setTxFormData({
       ...initialTxState,
+      date: getKarachiTodayString(),
       category: "Diesel / Fuel",
       expenseFolder: "Diesel / Fuel",
       targetAccountType: "NONE",
       paymentMethod: "CASH",
     });
     setCashOutModalOpen(true);
+    setTimeout(() => amountInputRef.current?.focus(), 120);
   };
 
   // Open Inter-Cash-Book Transfer Shortcut
   const openBookTransfer = () => {
-    const otherBook = cashBooks.find((b) => b.id !== selectedBook?.id);
+    const otherBook = cashBooks.find((b) => b.id !== selectedBook?.id && b.status !== "ARCHIVED");
+    setChallanBilties([]);
+    setShowTransportOverride(false);
     setTxFormData({
       ...initialTxState,
+      date: getKarachiTodayString(),
       category: "Inter-Cash-Book Transfer",
       expenseFolder: "Internal Transfer",
       targetAccountType: "CASH_BOOK_TRANSFER",
@@ -606,6 +897,7 @@ function CashBooksContent() {
       paymentMethod: "CASH",
     });
     setCashOutModalOpen(true);
+    setTimeout(() => amountInputRef.current?.focus(), 120);
   };
 
   const handleSaveStaffOrSupplier = async (e: React.FormEvent) => {
@@ -641,7 +933,11 @@ function CashBooksContent() {
   // Submit Cash IN
   const handleSaveCashIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedBook) return;
+    if (!selectedBook || submitLockRef.current) return;
+    if (String(selectedBook.status).toUpperCase() === "ARCHIVED") {
+      setFeedback({ type: "error", message: "Cannot add entries to an archived Cashbook. Restore it first." });
+      return;
+    }
     const amountVal = parseFloat(txFormData.amount);
     if (!amountVal || amountVal <= 0) {
       setFeedback({ type: "error", message: "Please enter a valid amount greater than 0" });
@@ -649,6 +945,7 @@ function CashBooksContent() {
     }
 
     try {
+      submitLockRef.current = true;
       setSubmitting(true);
       const idempotencyKey = `cbin-${selectedBook.id}-${txFormData.date}-${amountVal}-${Date.now()}`;
       const payload = {
@@ -656,7 +953,7 @@ function CashBooksContent() {
         type: "IN",
         amount: amountVal,
         date: txFormData.date,
-        voucherNumber: txFormData.voucherNumber || undefined,
+        supplierBillNumber: txFormData.supplierBillNumber.trim() || undefined,
         category: txFormData.category || "Freight Collection",
         expenseFolder: txFormData.expenseFolder || "Customer / Freight Receipt",
         targetAccountType: txFormData.targetAccountType || "NONE",
@@ -672,6 +969,8 @@ function CashBooksContent() {
         driverName: txFormData.driverName || undefined,
         biltyId: txFormData.biltyId || undefined,
         biltyNumber: txFormData.biltyNumber || undefined,
+        invoiceId: txFormData.invoiceId || undefined,
+        invoiceNumber: txFormData.invoiceNumber || undefined,
         attachment: txFormData.attachment || undefined,
         idempotencyKey,
       };
@@ -687,35 +986,49 @@ function CashBooksContent() {
         throw new Error(data.error || "Failed to record Cash IN");
       }
 
+      if (data.data) {
+        setTransactions((prev) => [data.data, ...prev.filter((t) => t.id !== data.data.id)]);
+      }
+
       setCashInModalOpen(false);
       toast.success(data.message || `Cash IN Rs ${amountVal.toLocaleString()} recorded!`);
       setFeedback({ type: "success", message: data.message || `Cash IN Rs ${amountVal.toLocaleString()} recorded successfully!` });
-      await fetchCashBooks();
-      await fetchTransactions(selectedBook.id);
-      await fetchDropdownData();
+      await Promise.all([
+        fetchCashBooks(),
+        fetchTransactions(selectedBook.id),
+        fetchDropdownData(),
+      ]);
     } catch (err: any) {
+      toast.error(err.message || "Failed to record Cash IN");
       setFeedback({ type: "error", message: err.message || "Failed to record Cash IN" });
     } finally {
       setSubmitting(false);
+      submitLockRef.current = false;
     }
   };
 
-  // Submit Cash OUT
-  const handleSaveCashOut = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedBook) return;
+  // Submit Cash OUT (supports both Save & Save And Add More)
+  const submitCashOut = async (saveAndAddMore: boolean) => {
+    if (!selectedBook || submitLockRef.current) return;
+    if (String(selectedBook.status).toUpperCase() === "ARCHIVED") {
+      setFeedback({ type: "error", message: "Cannot add entries to an archived Cashbook. Restore it first." });
+      return;
+    }
     const amountVal = parseFloat(txFormData.amount);
     if (!amountVal || amountVal <= 0) {
+      toast.error("Please enter a valid amount greater than 0");
       setFeedback({ type: "error", message: "Please enter a valid amount greater than 0" });
       return;
     }
 
     if (txFormData.targetAccountType === "CASH_BOOK_TRANSFER" && (!txFormData.targetCashBookId || txFormData.targetCashBookId === selectedBook.id)) {
-      setFeedback({ type: "error", message: "Please choose a different destination Cash Book for transfer." });
+      toast.error("Please choose a different destination Cashbook for transfer.");
+      setFeedback({ type: "error", message: "Please choose a different destination Cashbook for transfer." });
       return;
     }
 
     try {
+      submitLockRef.current = true;
       setSubmitting(true);
       const idempotencyKey = `cbout-${selectedBook.id}-${txFormData.date}-${amountVal}-${Date.now()}`;
       const payload = {
@@ -723,7 +1036,7 @@ function CashBooksContent() {
         type: "OUT",
         amount: amountVal,
         date: txFormData.date,
-        voucherNumber: txFormData.voucherNumber || undefined,
+        supplierBillNumber: txFormData.supplierBillNumber.trim() || undefined,
         category: txFormData.category || "Diesel / Fuel",
         expenseFolder: txFormData.expenseFolder || undefined,
         targetAccountType: txFormData.targetAccountType || "NONE",
@@ -746,6 +1059,8 @@ function CashBooksContent() {
         challanNumber: txFormData.challanNumber || undefined,
         biltyId: txFormData.biltyId || undefined,
         biltyNumber: txFormData.biltyNumber || undefined,
+        invoiceId: txFormData.invoiceId || undefined,
+        invoiceNumber: txFormData.invoiceNumber || undefined,
         route: txFormData.route || undefined,
         attachment: txFormData.attachment || undefined,
         idempotencyKey,
@@ -762,72 +1077,64 @@ function CashBooksContent() {
         throw new Error(data.error || "Failed to record Cash OUT");
       }
 
-      setCashOutModalOpen(false);
-      toast.success(data.message || `Cash OUT Rs ${amountVal.toLocaleString()} recorded!`);
+      if (data.data) {
+        setTransactions((prev) => [data.data, ...prev.filter((t) => t.id !== data.data.id)]);
+      }
+
+      toast.success(data.message || `Cash OUT Rs ${amountVal.toLocaleString()} saved!`);
       setFeedback({ type: "success", message: data.message || `Cash OUT Rs ${amountVal.toLocaleString()} recorded successfully!` });
-      await fetchCashBooks();
-      await fetchTransactions(selectedBook.id);
-      await fetchDropdownData();
+
+      if (saveAndAddMore) {
+        // Reset per-entry fields while strictly preserving selected Date (and category/mode workflow context)
+        const preservedDate = txFormData.date;
+        const preservedCategory = txFormData.category;
+        const preservedFolder = txFormData.expenseFolder;
+        const preservedMode = txFormData.paymentMethod;
+        const preservedTargetType = txFormData.targetAccountType;
+        setChallanBilties([]);
+        setChallanBiltiesError(null);
+        setTxFormData({
+          ...initialTxState,
+          date: preservedDate,
+          category: preservedCategory,
+          expenseFolder: preservedFolder,
+          paymentMethod: preservedMode,
+          targetAccountType: preservedTargetType,
+        });
+        setTimeout(() => {
+          amountInputRef.current?.focus();
+        }, 80);
+      } else {
+        setCashOutModalOpen(false);
+      }
+
+      await Promise.all([
+        fetchCashBooks(),
+        fetchTransactions(selectedBook.id),
+        fetchDropdownData(),
+      ]);
     } catch (err: any) {
+      toast.error(err.message || "Failed to record Cash OUT");
       setFeedback({ type: "error", message: err.message || "Failed to record Cash OUT" });
     } finally {
       setSubmitting(false);
+      submitLockRef.current = false;
     }
   };
 
-  // Delete Transaction
+  const handleSaveCashOut = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitCashOut(false);
+  };
+
+  // Delete Transaction (strict backend-first confirmation)
   const handleDeleteTransaction = async () => {
     if (!deleteTx || !selectedBook) return;
     try {
       setDeletingTx(true);
       const targetTxId = deleteTx.id;
 
-      // 1. Instantly remove from local transaction list and recalculate balances
-      const remainingTxs = transactions.filter((t) => t.id !== targetTxId);
-      const openBal = selectedBook.openingBalance || 0;
-      const newCredits = remainingTxs.reduce((sum, t) => sum + (t.credit || 0), 0);
-      const newDebits = remainingTxs.reduce((sum, t) => sum + (t.debit || 0), 0);
-      const newNetBalance = openBal + newCredits - newDebits;
-
-      // Recompute running balance sequentially for remaining entries
-      let running = openBal;
-      const recomputedTxs = remainingTxs.map((t) => {
-        running = running + (t.credit || 0) - (t.debit || 0);
-        return { ...t, balance: running, runningBalance: running };
-      });
-
-      setTransactions(recomputedTxs);
-
-      const updatedBook: CashBookItem = {
-        ...selectedBook,
-        totalCredits: newCredits,
-        totalDebits: newDebits,
-        currentBalance: newNetBalance,
-        transactionCount: recomputedTxs.length,
-      };
-
-      setSelectedBook(updatedBook);
-
-      // 2. Persist to localStorage
-      setCashBooks((prev) => {
-        const next = prev.map((b) => (b.id === selectedBook.id ? updatedBook : b));
-        try {
-          localStorage.setItem("spd_cash_books", JSON.stringify(next));
-        } catch {}
-        return next;
-      });
-
-      // 3. Supabase cloud deletion
-      if (isSupabaseConfigured) {
-        try {
-          await supabase.from("cash_books").delete().eq("id", targetTxId);
-        } catch (sbErr) {
-          console.warn("Supabase delete transaction warning:", sbErr);
-        }
-      }
-
-      // 4. Delete from backend API
-      const res = await fetch(`/api/admin/cash-books?txId=${targetTxId}&cashBookId=${selectedBook.id}`, {
+      const res = await fetch(`/api/admin/cash-books?txId=${encodeURIComponent(targetTxId)}&cashBookId=${encodeURIComponent(selectedBook.id)}`, {
         method: "DELETE",
       });
       const data = await res.json();
@@ -836,8 +1143,12 @@ function CashBooksContent() {
       }
 
       setDeleteTx(null);
-      toast.success("Transaction deleted successfully.");
+      toast.success("Transaction deleted and running balances recalculated.");
       setFeedback({ type: "success", message: "Transaction deleted successfully." });
+      await Promise.all([
+        fetchCashBooks(),
+        fetchTransactions(selectedBook.id),
+      ]);
     } catch (err: any) {
       toast.error(err.message || "Failed to delete entry");
       setFeedback({ type: "error", message: err.message || "Delete error" });
@@ -846,66 +1157,29 @@ function CashBooksContent() {
     }
   };
 
-  // Create New Cash Book
+  // Create New Cashbook (strict backend-first confirmation)
   const handleCreateBook = async (e: React.FormEvent) => {
     e.preventDefault();
     const bName = newBookData.name.trim();
     const bCity = newBookData.city.trim();
     if (!bName || !bCity) {
-      setFeedback({ type: "error", message: "Cash Book Name and City are required." });
+      setFeedback({ type: "error", message: "Cashbook Name and City are required." });
       return;
     }
 
     const existingMatch = cashBooks.find(
-      (b) => b.name.trim().toLowerCase() === bName.toLowerCase()
+      (b) => b.name.trim().toLowerCase() === bName.toLowerCase() && String(b.status).toUpperCase() !== "DELETED"
     );
     if (existingMatch) {
       setSelectedBook(existingMatch);
       setCreateBookOpen(false);
-      toast.info(`Cash book "${existingMatch.name}" is already open.`);
+      toast.info(`Cashbook "${existingMatch.name}" already exists.`);
       return;
     }
 
-    const openBal = parseFloat(newBookData.openingBalance) || 0;
-    const tempId = `cb-${Date.now()}`;
-    const newBookObj: CashBookItem = {
-      id: tempId,
-      name: bName,
-      city: bCity,
-      description: newBookData.description.trim() || `Operating cash book for ${bCity}`,
-      openingBalance: openBal,
-      totalCredits: 0,
-      totalDebits: 0,
-      currentBalance: openBal,
-      transactionCount: 0,
-      status: "ACTIVE",
-    };
-
-    // 1. Immediately save into state and storage, add as active tab
-    setCashBooks((prev) => {
-      const updated = [...prev.filter((b) => b.id !== tempId), newBookObj];
-      try {
-        localStorage.setItem("spd_cash_books", JSON.stringify(updated));
-      } catch {}
-      return updated;
-    });
-    setSelectedBook(newBookObj);
-    setTransactions([]);
-
-    // 2. Clean form reset, close modal, and show clean green notification
-    setCreateBookOpen(false);
-    setNewBookData({
-      name: "",
-      city: "Lahore",
-      operatorName: "",
-      officeAddress: "",
-      description: "",
-      openingBalance: "",
-    });
-    setFeedback({ type: "success", message: "Cash book created successfully" });
-
-    // 3. Sync to API in background without throwing UI error
     try {
+      setSubmitting(true);
+      const openBal = parseFloat(newBookData.openingBalance) || 0;
       const res = await fetch("/api/admin/cash-books", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -913,48 +1187,100 @@ function CashBooksContent() {
           action: "CREATE_BOOK",
           name: bName,
           city: bCity,
-          description: newBookData.description.trim(),
+          operatorName: newBookData.operatorName.trim(),
+          officeAddress: newBookData.officeAddress.trim(),
+          description: newBookData.description.trim() || `Operating cashbook for ${bCity}`,
           openingBalance: openBal,
         }),
       });
 
       const data = await res.json();
-      if (data.success && data.data) {
-        const serverBook = data.data;
-        setCashBooks((prev) => {
-          const updated = prev.map((b) => (b.id === tempId ? { ...b, ...serverBook } : b));
-          try {
-            localStorage.setItem("spd_cash_books", JSON.stringify(updated));
-          } catch {}
-          return updated;
-        });
-        setSelectedBook((prev) => (prev?.id === tempId ? { ...prev, ...serverBook } : prev));
+      if (!res.ok || !data.success || !data.data) {
+        throw new Error(data.error || "Failed to create Cashbook on server");
       }
+
+      const createdBook = data.data as CashBookItem;
+      setCreateBookOpen(false);
+      setNewBookData({
+        name: "",
+        city: "Lahore",
+        operatorName: "",
+        officeAddress: "",
+        description: "",
+        openingBalance: "",
+      });
+      toast.success(`Cashbook "${createdBook.name}" created!`);
+      setFeedback({ type: "success", message: `Cashbook "${createdBook.name}" created successfully.` });
+      await fetchCashBooks();
+      setSelectedBook(createdBook);
     } catch (err: any) {
-      console.warn("Background cash book sync warning:", err);
+      toast.error(err.message || "Failed to create Cashbook");
+      setFeedback({ type: "error", message: err.message || "Failed to create Cashbook" });
+    } finally {
+      setSubmitting(false);
     }
   };
 
-  // Archive / Soft Delete Cash Book
-  const handleArchiveBook = async () => {
+  // Archive Cashbook (Authorized)
+  const handleArchiveBook = async (overridePassword?: string) => {
     if (!selectedBook) return;
+    const pwd = (overridePassword ?? deleteBookPassword).trim();
+    if (!pwd) {
+      setDeleteBookPasswordError("Admin password is required to archive this Cashbook.");
+      return;
+    }
     try {
       setArchivingBook(true);
-      const res = await fetch(`/api/admin/cash-books?cashBookId=${selectedBook.id}`, {
-        method: "DELETE",
+      setDeleteBookPasswordError("");
+      const res = await fetch("/api/admin/cash-books", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "ARCHIVE_BOOK",
+          cashBookId: selectedBook.id,
+          adminPassword: pwd,
+        }),
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
+        setDeleteBookPasswordError(data.error || "Authorization failed");
         throw new Error(data.error || "Failed to archive book");
       }
 
       setArchiveBookOpen(false);
-      setFeedback({ type: "success", message: `"${selectedBook.name}" archived.` });
+      setDeleteBookOpen(false);
+      setDeleteBookPassword("");
+      setDeleteBookHasTransactions(null);
+      setSelectedBook(null);
+      toast.success(data.message || `"${selectedBook.name}" archived.`);
+      setFeedback({ type: "success", message: data.message || `"${selectedBook.name}" archived.` });
       await fetchCashBooks();
     } catch (err: any) {
-      setFeedback({ type: "error", message: err.message || "Archive error" });
+      toast.error(err.message || "Archive failed");
     } finally {
       setArchivingBook(false);
+    }
+  };
+
+  // Restore Archived Cashbook
+  const handleRestoreBook = async (book: CashBookItem) => {
+    try {
+      const res = await fetch("/api/admin/cash-books", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "RESTORE_BOOK",
+          cashBookId: book.id,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        throw new Error(data.error || "Failed to restore Cashbook");
+      }
+      toast.success(data.message || `"${book.name}" restored to Active Cashbooks.`);
+      await fetchCashBooks();
+    } catch (err: any) {
+      toast.error(err.message || "Restore failed");
     }
   };
 
@@ -987,7 +1313,7 @@ function CashBooksContent() {
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
-        throw new Error(data.error || "Failed to update cash book");
+        throw new Error(data.error || "Failed to update cashbook");
       }
 
       const updatedBook: CashBookItem = {
@@ -998,72 +1324,154 @@ function CashBooksContent() {
       };
 
       setSelectedBook(updatedBook);
-      setCashBooks((prev) => {
-        const next = prev.map((b) => (b.id === selectedBook.id ? updatedBook : b));
-        try {
-          localStorage.setItem("spd_cash_books", JSON.stringify(next));
-        } catch {}
-        return next;
-      });
-
       setEditBookOpen(false);
-      setFeedback({ type: "success", message: `Cash book renamed to "${updatedBook.name}".` });
-      toast.success("Cash book name updated successfully");
+      setFeedback({ type: "success", message: `Cashbook renamed to "${updatedBook.name}".` });
+      toast.success("Cashbook name updated successfully");
       await fetchCashBooks();
     } catch (err: any) {
-      setFeedback({ type: "error", message: err.message || "Failed to update cash book" });
-      toast.error(err.message || "Failed to update cash book");
+      setFeedback({ type: "error", message: err.message || "Failed to update cashbook" });
+      toast.error(err.message || "Failed to update cashbook");
     } finally {
       setSavingBookName(false);
     }
   };
 
-  // Permanent Delete Cash Book (checks for existing transactions and requires admin password)
+  // Permanent Delete Cashbook (server-side password validation + tombstone, blocks if non-empty -> prompts Archive)
   const handleDeleteBook = async () => {
     if (!selectedBook) return;
     if (!deleteBookPassword.trim()) {
-      setDeleteBookPasswordError("Admin password is required to delete a Cash Book.");
-      return;
-    }
-    const valid = ["admin", "admin123", "spdadmin", "superadmin", "spd2026"].includes(
-      deleteBookPassword.trim().toLowerCase()
-    );
-    if (!valid) {
-      setDeleteBookPasswordError("Incorrect Admin Password. Deletion unauthorized.");
+      setDeleteBookPasswordError("Admin password is required to delete or archive a Cashbook.");
       return;
     }
 
     try {
       setDeletingBook(true);
-      const res = await fetch(`/api/admin/cash-books?cashBookId=${selectedBook.id}`, {
+      setDeleteBookPasswordError("");
+      setDeleteBookHasTransactions(null);
+      const res = await fetch(`/api/admin/cash-books?cashBookId=${encodeURIComponent(selectedBook.id)}`, {
         method: "DELETE",
+        headers: {
+          "x-admin-password": deleteBookPassword.trim(),
+        },
       });
       const data = await res.json();
+      if (res.status === 409 && data.hasTransactions) {
+        setDeleteBookHasTransactions(Number(data.transactionCount || 0));
+        setDeleteBookPasswordError(
+          data.error || "This Cashbook has historical transactions and cannot be permanently deleted. You can Archive it instead."
+        );
+        return;
+      }
       if (!res.ok || !data.success) {
-        throw new Error(data.error || "Failed to delete cash book");
+        setDeleteBookPasswordError(data.error || "Deletion rejected by server.");
+        throw new Error(data.error || "Failed to delete cashbook");
       }
 
       setDeleteBookOpen(false);
       setArchiveBookOpen(false);
       setDeleteBookPassword("");
+      setShowDeleteBookPassword(false);
       setDeleteBookPasswordError("");
-      setFeedback({ type: "success", message: `"${selectedBook.name}" deleted successfully.` });
-      toast.success(`"${selectedBook.name}" deleted successfully.`);
-
-      setCashBooks((prev) => {
-        const remaining = prev.filter((b) => b.id !== selectedBook.id);
-        try {
-          localStorage.setItem("spd_cash_books", JSON.stringify(remaining));
-        } catch {}
-        setSelectedBook(null);
-        return remaining;
-      });
+      setDeleteBookHasTransactions(null);
+      setSelectedBook(null);
+      setFeedback({ type: "success", message: data.message || `"${selectedBook.name}" permanently deleted.` });
+      toast.success(data.message || `"${selectedBook.name}" deleted permanently.`);
       await fetchCashBooks();
     } catch (err: any) {
       setFeedback({ type: "error", message: err.message || "Delete error" });
       toast.error(err.message || "Delete error");
     } finally {
       setDeletingBook(false);
+    }
+  };
+
+  // Open Password-Protected Transaction Editor
+  const openEditTx = (tx: TransactionItem) => {
+    const amt = tx.credit > 0 ? tx.credit : tx.debit;
+    setEditTx(tx);
+    setEditTxError("");
+    setShowEditPassword(false);
+    setEditTxForm({
+      date: (tx.date || "").slice(0, 10) || getKarachiTodayString(),
+      amount: String(amt || ""),
+      category: tx.category || "",
+      expenseFolder: tx.expenseFolder || "",
+      paymentMethod: tx.paymentMethod || "CASH",
+      supplierBillNumber: tx.supplierBillNumber || "",
+      party: tx.party || tx.accountPerson || "",
+      description: tx.description || "",
+      notes: tx.notes || "",
+      vehicleNumber: tx.vehicleNumber || "",
+      driverName: tx.driverName || "",
+      challanNumber: tx.challanNumber || "",
+      biltyNumber: tx.biltyNumber || "",
+      invoiceNumber: tx.invoiceNumber || "",
+      route: tx.route || "",
+      editReason: "",
+      adminPassword: "",
+    });
+  };
+
+  const handleSaveEditTx = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editTx || !selectedBook) return;
+    const amtVal = parseFloat(editTxForm.amount);
+    if (!amtVal || amtVal <= 0) {
+      setEditTxError("Amount must be greater than 0.");
+      return;
+    }
+    if (!editTxForm.adminPassword.trim()) {
+      setEditTxError("Admin password is required to edit a financial entry.");
+      return;
+    }
+
+    try {
+      setSavingEditTx(true);
+      setEditTxError("");
+      const res = await fetch("/api/admin/cash-books", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "EDIT_TRANSACTION",
+          txId: editTx.id,
+          cashBookId: selectedBook.id,
+          adminPassword: editTxForm.adminPassword.trim(),
+          editReason: editTxForm.editReason.trim() || "Authorized ledger correction",
+          date: editTxForm.date,
+          amount: amtVal,
+          category: editTxForm.category,
+          expenseFolder: editTxForm.expenseFolder,
+          paymentMethod: editTxForm.paymentMethod,
+          supplierBillNumber: editTxForm.supplierBillNumber.trim(),
+          party: editTxForm.party.trim(),
+          description: editTxForm.description.trim(),
+          notes: editTxForm.notes.trim(),
+          vehicleNumber: editTxForm.vehicleNumber.trim(),
+          driverName: editTxForm.driverName.trim(),
+          challanNumber: editTxForm.challanNumber.trim(),
+          biltyNumber: editTxForm.biltyNumber.trim(),
+          invoiceNumber: editTxForm.invoiceNumber.trim(),
+          route: editTxForm.route.trim(),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setEditTxError(data.error || "Authorization or validation failed.");
+        return;
+      }
+
+      setEditTx(null);
+      toast.success("Transaction updated & audit history recorded.");
+      setFeedback({ type: "success", message: "Transaction updated with audit trail & recalculated balances." });
+      await Promise.all([
+        fetchCashBooks(),
+        fetchTransactions(selectedBook.id),
+        fetchDropdownData(),
+      ]);
+    } catch (err: any) {
+      setEditTxError(err.message || "Failed to update transaction");
+    } finally {
+      setSavingEditTx(false);
     }
   };
 
@@ -1153,7 +1561,8 @@ function CashBooksContent() {
       running += (cr - dr);
       return {
         "Date": t.date ? new Date(t.date).toLocaleDateString("en-GB") : "",
-        "Voucher #": t.voucherNumber || t.id?.slice(0, 8) || "",
+        "SPD Voucher #": t.voucherNumber || t.id?.slice(0, 8) || "",
+        "Supplier Bill / Slip #": t.supplierBillNumber || "",
         "Party / Account": statement.partyName,
         "Description": t.description || "",
         "Category": t.category || "",
@@ -1164,6 +1573,7 @@ function CashBooksContent() {
         "Vehicle #": t.vehicleNumber || "",
         "Driver": t.driverName || "",
         "Bilty #": t.biltyNumber || "",
+        "Invoice / Bill #": t.invoiceNumber || "",
         "Challan #": t.challanNumber || "",
         "Route": t.route || "",
         "Remarks": t.notes || "",
@@ -1177,23 +1587,33 @@ function CashBooksContent() {
     setFeedback({ type: "success", message: `Exported ledger for "${statement.partyName}" to Excel (.xlsx)` });
   };
 
-  // Universal Export to Excel / CSV
+  // Complete Cashbook Export to Excel (.xlsx) respecting active filters
   const handleExportExcel = () => {
     if (!filteredTransactions.length || !selectedBook) return;
+    const periodLabel = startDate || endDate
+      ? `${startDate || "Start"}_to_${endDate || "Today"}`
+      : "All_Time";
+
     const data = filteredTransactions.map((t) => ({
+      "Cashbook": selectedBook.name,
+      "Export Period": startDate || endDate ? `${startDate || "..."} to ${endDate || "..."}` : "Complete Ledger",
       "Date": t.date ? new Date(t.date).toLocaleDateString("en-GB") : "",
-      "Voucher #": t.voucherNumber || "",
+      "SPD Voucher #": t.voucherNumber || t.id?.slice(0, 8) || "",
+      "Supplier Bill / Slip #": t.supplierBillNumber || "",
       "Description": t.description || "",
       "Category": t.category || "",
+      "Expense Folder": t.expenseFolder || "",
       "Party / Vendor": t.party || t.accountPerson || "",
       "Payment Mode": t.paymentMethod || "CASH",
       "Cash IN (آمد)": t.credit || 0,
       "Cash OUT (خرچہ)": t.debit || 0,
-      "Running Balance": t.balance || 0,
+      "Running Balance": t.runningBalance ?? t.balance ?? 0,
+      "Internal Transfer": t.isInternalTransfer ? "Yes" : "No",
       "Vehicle #": t.vehicleNumber || "",
       "Driver": t.driverName || "",
       "Challan #": t.challanNumber || "",
       "Bilty #": t.biltyNumber || "",
+      "Invoice / Bill #": t.invoiceNumber || "",
       "Route": t.route || "",
       "Proof Slip": t.attachment ? "Attached" : "No",
       "Remarks / Notes": t.notes || "",
@@ -1201,8 +1621,9 @@ function CashBooksContent() {
 
     exportToExcel(
       data,
-      `CashBook_${selectedBook.name.replace(/\s+/g, "_")}`
+      `Cashbook_${selectedBook.name.replace(/\s+/g, "_")}_${periodLabel}`
     );
+    toast.success(`Exported ${data.length} ledger rows for "${selectedBook.name}"`);
   };
 
   // Print Day Book
@@ -1210,7 +1631,7 @@ function CashBooksContent() {
     setPrintTarget("BOOK");
     setTimeout(() => {
       window.print();
-    }, 50);
+    }, 60);
   };
 
   return (
@@ -1243,29 +1664,72 @@ function CashBooksContent() {
       )}
 
       {/* ======================================================== */}
-      {/* VIEW 1: ALL CASH BOOKS OVERVIEW (PDF PAGE 38 REQUIREMENT) */}
+      {/* VIEW 1: CASHBOOKS OVERVIEW & MONTHLY SUMMARY */}
       {/* ======================================================== */}
       {!selectedBook && (
         <div className="print:hidden space-y-6">
           {/* Header */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div>
-              <div className="flex items-center gap-2">
-                <div className="p-2 rounded-xl bg-spd-blue/10 dark:bg-spd-blue/20 text-spd-blue">
-                  <Wallet className="h-6 w-6" />
-                </div>
-                <div>
-                  <h1 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white tracking-tight">
-                    Cash Books & Station Registers
-                  </h1>
-                  <p className="text-xs text-muted-foreground">
-                    Interactive station and terminal cash books with live balances and transaction ledgers.
-                  </p>
-                </div>
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <div className="p-2.5 rounded-xl bg-spd-blue/10 dark:bg-spd-blue/20 text-spd-blue shrink-0">
+                <Wallet className="h-6 w-6" />
+              </div>
+              <div>
+                <h1 className="text-xl sm:text-2xl font-black text-slate-900 dark:text-white tracking-tight">
+                  Cashbooks
+                </h1>
+                <p className="text-xs text-muted-foreground">
+                  Monthly balances, station cashbooks, collections &amp; verified day ledgers ({formatMonthLabel(selectedMonth)}).
+                </p>
               </div>
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
+              {/* Month Switcher */}
+              <div className="flex items-center bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl p-0.5 shadow-xs">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setSelectedMonth((m) => shiftMonthString(m, -1))}
+                  className="h-8 w-8 p-0 rounded-lg"
+                  title="Previous Month"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </Button>
+                <div className="flex items-center gap-1.5 px-2.5">
+                  <Calendar className="w-3.5 h-3.5 text-spd-blue" />
+                  <input
+                    type="month"
+                    value={selectedMonth}
+                    onChange={(e) => e.target.value && setSelectedMonth(e.target.value)}
+                    className="text-xs font-bold bg-transparent border-none outline-none cursor-pointer w-[112px]"
+                    aria-label="Select Accounting Month"
+                  />
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => setSelectedMonth((m) => shiftMonthString(m, 1))}
+                  className="h-8 w-8 p-0 rounded-lg"
+                  title="Next Month"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </Button>
+              </div>
+
+              <Button
+                type="button"
+                variant={includeArchived ? "secondary" : "outline"}
+                size="sm"
+                onClick={() => setIncludeArchived((v) => !v)}
+                className="rounded-xl text-xs h-9 font-bold gap-1.5"
+              >
+                <Archive className="w-3.5 h-3.5" />
+                {includeArchived ? "Hide Archived" : "Archived"}
+              </Button>
+
               <Button
                 variant="outline"
                 size="sm"
@@ -1282,138 +1746,243 @@ function CashBooksContent() {
                 className="bg-spd-blue hover:bg-blue-800 text-white rounded-xl text-xs h-9 font-bold gap-1.5 shadow-sm"
               >
                 <Plus className="w-3.5 h-3.5" />
-                Create New Cash Book
+                New Cashbook
               </Button>
             </div>
           </div>
 
-          {/* 4 Combined KPI Cards */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3 sm:gap-4">
-            <div className="bg-slate-900 text-white border border-slate-800 rounded-2xl p-4 shadow-sm">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-slate-300">Total Cash in Hand</p>
-              <p className="text-xl font-black text-amber-300 mt-1 font-mono">
-                Rs {cashBooks.reduce((sum, b) => sum + (Number(b.currentBalance) || 0), 0).toLocaleString()}
-              </p>
-              <p className="text-[10px] text-slate-400 mt-0.5">Combined across all active stations</p>
+          {apiLoadError && (
+            <div className="p-4 rounded-2xl border border-rose-300 bg-rose-50 dark:bg-rose-950/40 text-rose-800 dark:text-rose-200 flex items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2 font-bold">
+                <ShieldAlert className="w-4 h-4 shrink-0 text-rose-600" />
+                <span>Database Retrieval Error: {apiLoadError} (Balances are withheld rather than showing Rs 0.)</span>
+              </div>
+              <Button type="button" size="sm" variant="outline" onClick={fetchCashBooks} className="h-7 text-xs">
+                Retry
+              </Button>
             </div>
+          )}
 
-            <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 shadow-sm">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-800">Total Cash IN (آمد)</p>
-              <p className="text-xl font-black text-emerald-700 mt-1 font-mono">
-                +Rs {cashBooks.reduce((sum, b) => sum + (Number(b.totalCredits) || 0), 0).toLocaleString()}
-              </p>
-              <p className="text-[10px] text-emerald-600 mt-0.5">Total station receipts & collections</p>
-            </div>
+          {/* 4 Combined KPI Cards (Outer Monthly Summary) */}
+          {(() => {
+            const activeOnly = cashBooks.filter((b) => String(b.status).toUpperCase() !== "ARCHIVED");
+            const combinedCashInHand = activeOnly.reduce((sum, b) => sum + (Number(b.monthClosingBalance ?? b.currentBalance) || 0), 0);
+            const combinedPrevMonth = activeOnly.reduce((sum, b) => sum + (Number(b.previousMonthBalance ?? b.openingBalance) || 0), 0);
+            const combinedMonthIn = activeOnly.reduce((sum, b) => sum + (Number(b.monthOperatingIn ?? b.monthCashIn) || 0), 0);
+            const combinedMonthOut = activeOnly.reduce((sum, b) => sum + (Number(b.monthOperatingOut ?? b.monthCashOut) || 0), 0);
 
-            <div className="bg-rose-50 border border-rose-200 rounded-2xl p-4 shadow-sm">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-rose-800">Total Cash OUT (خرچہ)</p>
-              <p className="text-xl font-black text-rose-700 mt-1 font-mono">
-                -Rs {cashBooks.reduce((sum, b) => sum + (Number(b.totalDebits) || 0), 0).toLocaleString()}
-              </p>
-              <p className="text-[10px] text-rose-600 mt-0.5">Operational expenses & driver advances</p>
-            </div>
-
-            <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Active Cash Books</p>
-              <p className="text-xl font-black text-slate-900 dark:text-white mt-1 font-mono">
-                {cashBooks.length} Stations
-              </p>
-              <p className="text-[10px] text-muted-foreground mt-0.5">Karachi, Lahore & terminals</p>
-            </div>
-          </div>
-
-          {/* Grid of Interactive Cash Book Cards (Page 38) */}
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-            {cashBooks.map((b) => (
-              <div
-                key={b.id}
-                onClick={() => setSelectedBook(b)}
-                className="bg-card border-2 border-slate-200 dark:border-slate-800 hover:border-spd-blue rounded-2xl p-5 shadow-sm hover:shadow-md transition-all flex flex-col justify-between cursor-pointer group"
-              >
-                <div>
-                  <div className="flex items-center justify-between gap-2 mb-2">
-                    <span className="px-2.5 py-1 rounded-lg text-xs font-black uppercase bg-spd-blue/10 text-spd-blue border border-spd-blue/20">
-                      {b.city || "Branch"} Station
-                    </span>
-                    <span className="text-[11px] font-mono text-muted-foreground">
-                      {b.transactionCount || 0} entries
-                    </span>
-                  </div>
-
-                  <h3 className="text-lg font-black text-foreground group-hover:text-spd-blue transition-colors">
-                    {b.name}
-                  </h3>
-                  {b.operatorName && (
-                    <p className="text-xs text-muted-foreground mt-0.5 font-medium">
-                      In-Charge: <span className="font-bold text-foreground">{b.operatorName}</span>
-                    </p>
-                  )}
-                  {b.officeAddress && (
-                    <p className="text-[11px] text-muted-foreground mt-0.5 line-clamp-1">
-                      {b.officeAddress}
-                    </p>
-                  )}
-
-                  {/* 3-column breakdown */}
-                  <div className="grid grid-cols-3 gap-2 p-3 my-4 bg-muted/40 rounded-xl text-center">
-                    <div>
-                      <span className="text-[10px] text-muted-foreground block font-bold">Opening</span>
-                      <span className="text-xs font-mono font-bold text-foreground">
-                        Rs {(b.openingBalance || 0).toLocaleString()}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-[10px] text-emerald-600 block font-bold">Total IN</span>
-                      <span className="text-xs font-mono font-bold text-emerald-600">
-                        +{(b.totalCredits || 0).toLocaleString()}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-[10px] text-rose-600 block font-bold">Total OUT</span>
-                      <span className="text-xs font-mono font-bold text-rose-600">
-                        -{(b.totalDebits || 0).toLocaleString()}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* Current Balance Highlight Box */}
-                  <div className="p-3.5 rounded-xl bg-gradient-to-r from-slate-900 to-slate-800 text-white flex items-center justify-between">
-                    <div>
-                      <span className="text-[10px] uppercase font-bold text-slate-300 block">Current Cash Balance</span>
-                      <span className="text-xl font-black font-mono text-amber-300">
-                        Rs {(b.currentBalance || 0).toLocaleString()}
-                      </span>
-                    </div>
-                    <Wallet className="h-6 w-6 text-amber-400 opacity-80" />
-                  </div>
+            return (
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+                <div className="bg-slate-900 text-white border border-slate-800 rounded-2xl p-4 shadow-sm">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-slate-300">Cash in Hand</p>
+                  <p className="text-xl font-black text-amber-300 mt-1 font-mono">
+                    {apiLoadError ? "Unavailable" : `Rs ${combinedCashInHand.toLocaleString()}`}
+                  </p>
+                  <p className="text-[10px] text-slate-400 mt-0.5">
+                    Closing ({formatMonthLabel(selectedMonth)}) • Prev: Rs {combinedPrevMonth.toLocaleString()}
+                  </p>
                 </div>
 
-                {/* Footer Action */}
-                <div className="mt-4 pt-3 border-t border-border">
-                  <Button
-                    size="sm"
-                    className="w-full bg-spd-blue hover:bg-blue-800 text-white font-bold text-xs rounded-xl gap-2"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setSelectedBook(b);
-                    }}
-                  >
-                    <span>Open Day Book Ledger</span>
-                    <ArrowRight className="h-3.5 w-3.5" />
-                  </Button>
+                <div className="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/50 rounded-2xl p-4 shadow-sm">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-800 dark:text-emerald-300">Total Cash IN</p>
+                  <p className="text-xl font-black text-emerald-700 dark:text-emerald-400 mt-1 font-mono">
+                    +Rs {combinedMonthIn.toLocaleString()}
+                  </p>
+                  <p className="text-[10px] text-emerald-600 dark:text-emerald-400/80 mt-0.5">
+                    {formatMonthLabel(selectedMonth)} (excl. transfers)
+                  </p>
+                </div>
+
+                <div className="bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/50 rounded-2xl p-4 shadow-sm">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-rose-800 dark:text-rose-300">Total Cash OUT</p>
+                  <p className="text-xl font-black text-rose-700 dark:text-rose-400 mt-1 font-mono">
+                    -Rs {combinedMonthOut.toLocaleString()}
+                  </p>
+                  <p className="text-[10px] text-rose-600 dark:text-rose-400/80 mt-0.5">
+                    {formatMonthLabel(selectedMonth)} (excl. transfers)
+                  </p>
+                </div>
+
+                <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-4 shadow-sm">
+                  <p className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">Active Cashbooks</p>
+                  <p className="text-xl font-black text-slate-900 dark:text-white mt-1 font-mono">
+                    {activeOnly.length} Stations
+                  </p>
+                  <p className="text-[10px] text-muted-foreground mt-0.5">
+                    {cashBooks.length > activeOnly.length ? `${cashBooks.length - activeOnly.length} archived • ` : ""}
+                    Live synced registers
+                  </p>
                 </div>
               </div>
-            ))}
+            );
+          })()}
+
+          {/* Grid of Interactive Cashbook Cards */}
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+            {cashBooks.map((b) => {
+              const isArchived = String(b.status).toUpperCase() === "ARCHIVED";
+              const prevMonthBal = b.previousMonthBalance ?? b.openingBalance ?? 0;
+              const monthIn = b.monthCashIn ?? 0;
+              const monthOut = b.monthCashOut ?? 0;
+              const monthClosing = b.monthClosingBalance ?? b.currentBalance ?? 0;
+
+              return (
+                <div
+                  key={b.id}
+                  onClick={() => setSelectedBook(b)}
+                  className={cn(
+                    "bg-card border-2 rounded-2xl p-5 shadow-sm hover:shadow-md transition-all flex flex-col justify-between cursor-pointer group",
+                    isArchived
+                      ? "border-amber-300/70 dark:border-amber-800 opacity-85"
+                      : "border-slate-200 dark:border-slate-800 hover:border-spd-blue"
+                  )}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-2">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="px-2.5 py-1 rounded-lg text-xs font-black uppercase bg-spd-blue/10 text-spd-blue border border-spd-blue/20">
+                          {b.city || "Branch"} Station
+                        </span>
+                        {isArchived && (
+                          <span className="px-2 py-0.5 rounded-lg text-[10px] font-black uppercase bg-amber-100 text-amber-800 border border-amber-300">
+                            Archived
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[11px] font-mono text-muted-foreground">
+                        {b.monthEntryCount ?? 0} this mo • {b.transactionCount || 0} total
+                      </span>
+                    </div>
+
+                    <h3 className="text-lg font-black text-foreground group-hover:text-spd-blue transition-colors">
+                      {b.name}
+                    </h3>
+                    {b.operatorName && (
+                      <p className="text-xs text-muted-foreground mt-0.5 font-medium">
+                        In-Charge: <span className="font-bold text-foreground">{b.operatorName}</span>
+                      </p>
+                    )}
+                    {b.officeAddress && (
+                      <p className="text-[11px] text-muted-foreground mt-0.5 line-clamp-1">
+                        {b.officeAddress}
+                      </p>
+                    )}
+
+                    {b.hasIncompleteDates && (
+                      <div className="mt-2 px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-[10px] font-semibold text-amber-800 flex items-center gap-1.5">
+                        <AlertTriangle className="w-3 h-3 shrink-0" />
+                        <span>Some historical rows have missing dates; review ledger dates.</span>
+                      </div>
+                    )}
+
+                    {/* 3-column Monthly Breakdown */}
+                    <div className="grid grid-cols-3 gap-2 p-3 my-4 bg-muted/40 rounded-xl text-center">
+                      <div>
+                        <span className="text-[10px] text-muted-foreground block font-bold leading-tight">
+                          Previous Month Balance
+                        </span>
+                        <span className="text-xs font-mono font-bold text-foreground mt-0.5 block">
+                          Rs {prevMonthBal.toLocaleString()}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] text-emerald-600 block font-bold leading-tight">
+                          Month Cash IN
+                        </span>
+                        <span className="text-xs font-mono font-bold text-emerald-600 mt-0.5 block">
+                          +{monthIn.toLocaleString()}
+                        </span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] text-rose-600 block font-bold leading-tight">
+                          Month Cash OUT
+                        </span>
+                        <span className="text-xs font-mono font-bold text-rose-600 mt-0.5 block">
+                          -{monthOut.toLocaleString()}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Current Month Closing Balance Highlight Box */}
+                    <div className="p-3.5 rounded-xl bg-gradient-to-r from-slate-900 to-slate-800 text-white flex items-center justify-between">
+                      <div>
+                        <span className="text-[10px] uppercase font-bold text-slate-300 block">
+                          {formatMonthLabel(selectedMonth)} Closing Balance
+                        </span>
+                        <span className="text-xl font-black font-mono text-amber-300">
+                          Rs {monthClosing.toLocaleString()}
+                        </span>
+                        {b.currentBalance !== monthClosing && (
+                          <span className="text-[10px] text-slate-400 block font-mono">
+                            All-Time Ledger Bal: Rs {(b.currentBalance || 0).toLocaleString()}
+                          </span>
+                        )}
+                      </div>
+                      <Wallet className="h-6 w-6 text-amber-400 opacity-80" />
+                    </div>
+                  </div>
+
+                  {/* Footer Action */}
+                  <div className="mt-4 pt-3 border-t border-border flex items-center gap-2">
+                    <Button
+                      size="sm"
+                      className="flex-1 bg-spd-blue hover:bg-blue-800 text-white font-bold text-xs rounded-xl gap-2"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedBook(b);
+                      }}
+                    >
+                      <span>Open Cashbook Ledger</span>
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </Button>
+                    {isArchived && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleRestoreBook(b);
+                        }}
+                        className="text-xs font-bold rounded-xl border-emerald-300 text-emerald-700 hover:bg-emerald-50"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5 mr-1" />
+                        Restore
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}
 
       {/* ======================================================== */}
-      {/* VIEW 2: SPECIFIC CASH BOOK DAY LEDGER */}
+      {/* VIEW 2: SPECIFIC CASHBOOK HISTORICAL LEDGER */}
       {/* ======================================================== */}
       {selectedBook && (
         <div className="print:hidden space-y-6">
-          {/* Top Bar with "← Back to All Cash Books" */}
+          {String(selectedBook.status).toUpperCase() === "ARCHIVED" && (
+            <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-300 text-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 font-bold">
+                <Archive className="w-4 h-4 text-amber-600 shrink-0" />
+                <span>This Cashbook is archived. Historical entries remain intact, and new postings are locked until restored.</span>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => handleRestoreBook(selectedBook)}
+                className="border-emerald-400 bg-white text-emerald-700 hover:bg-emerald-50 text-xs font-bold h-8"
+              >
+                <RotateCcw className="w-3.5 h-3.5 mr-1" />
+                Restore Cashbook
+              </Button>
+            </div>
+          )}
+
+          {/* Top Bar with "← Back to Cashbooks" */}
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-card p-4 rounded-2xl border">
             <div className="flex items-center gap-3">
               <Button
@@ -1423,10 +1992,10 @@ function CashBooksContent() {
                 className="font-bold text-xs rounded-xl gap-1.5 border-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
               >
                 <ArrowLeft className="w-4 h-4 text-spd-red" />
-                <span>← Back to All Cash Books</span>
+                <span>← Back to Cashbooks</span>
               </Button>
               <div>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <h1 className="text-lg font-black text-foreground">{selectedBook.name}</h1>
                   <Badge variant="outline" className="text-xs font-bold">{selectedBook.city}</Badge>
                 </div>
@@ -1438,10 +2007,10 @@ function CashBooksContent() {
               <Button
                 variant="outline"
                 size="sm"
-                onClick={fetchCashBooks}
+                onClick={() => { fetchCashBooks(); fetchTransactions(selectedBook.id); }}
                 className="rounded-xl text-xs h-9 font-bold"
               >
-                <RefreshCw className={cn("w-3.5 h-3.5 mr-1.5", loading && "animate-spin")} />
+                <RefreshCw className={cn("w-3.5 h-3.5 mr-1.5", (loading || txLoading) && "animate-spin")} />
                 Sync
               </Button>
 
@@ -1463,7 +2032,7 @@ function CashBooksContent() {
                 className="rounded-xl text-xs h-9 font-bold"
               >
                 <Printer className="w-3.5 h-3.5 mr-1.5" />
-                Print Day Book
+                Print Cashbook
               </Button>
 
               <Button
@@ -1479,11 +2048,15 @@ function CashBooksContent() {
               <Button
                 variant="ghost"
                 size="sm"
-                onClick={() => setDeleteBookOpen(true)}
+                onClick={() => {
+                  setDeleteBookHasTransactions(null);
+                  setDeleteBookPasswordError("");
+                  setDeleteBookOpen(true);
+                }}
                 className="text-xs text-rose-600 hover:bg-rose-50 h-9 font-bold"
               >
                 <Trash2 className="w-3.5 h-3.5 mr-1" />
-                Delete
+                Delete / Archive
               </Button>
             </div>
           </div>
@@ -1803,14 +2376,14 @@ function CashBooksContent() {
             >
               <option value="ALL">All Categories</option>
               <optgroup label="Cash IN">
-                {CASH_IN_CATEGORIES.map((c) => (
+                {allCashInCategories.map((c) => (
                   <option key={c} value={c}>
                     {c}
                   </option>
                 ))}
               </optgroup>
               <optgroup label="Cash OUT">
-                {CASH_OUT_CATEGORIES.map((c) => (
+                {allCashOutCategories.map((c) => (
                   <option key={c} value={c}>
                     {c}
                   </option>
@@ -1825,8 +2398,8 @@ function CashBooksContent() {
       {/* TRANSACTIONS DAY BOOK TABLE WITH RUNNING BALANCES */}
       {/* ======================================================== */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-xs overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
-          <div className="flex items-center gap-2">
+        <div className="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between flex-wrap gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <FileSpreadsheet className="w-4 h-4 text-spd-blue" />
             <h2 className="text-sm font-black text-slate-900 dark:text-white">
               Ledger Transactions ({filteredTransactions.length})
@@ -1836,42 +2409,45 @@ function CashBooksContent() {
                 {selectedBook.name}
               </Badge>
             )}
+            {(startDate || endDate) && (
+              <Badge className="text-[10px] bg-blue-50 text-spd-blue border border-blue-200">
+                Period: {startDate || "..."} → {endDate || "..."}
+              </Badge>
+            )}
           </div>
 
-          {selectedBook && (
-            <div className="flex items-center gap-1.5">
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={openEditBook}
-                className="text-xs text-spd-blue hover:text-spd-blue hover:bg-spd-blue/10 h-8 font-bold"
-              >
-                <Pencil className="w-3.5 h-3.5 mr-1" />
-                Edit Name
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => setDeleteBookOpen(true)}
-                className="text-xs text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 h-8 font-bold"
-              >
-                <Trash2 className="w-3.5 h-3.5 mr-1" />
-                Delete Book
-              </Button>
-            </div>
-          )}
+          <span className="text-[11px] text-muted-foreground">
+            Sorted latest-first • Running balance computed chronologically
+          </span>
         </div>
 
-        {txLoading ? (
+        {txLoadError ? (
+          <div className="p-8 text-center space-y-3">
+            <div className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold">
+              <ShieldAlert className="w-4 h-4 text-rose-600" />
+              <span>{txLoadError}</span>
+            </div>
+            <div>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => selectedBook && fetchTransactions(selectedBook.id)}
+              >
+                <RefreshCw className="w-3.5 h-3.5 mr-1.5" /> Retry Loading Ledger
+              </Button>
+            </div>
+          </div>
+        ) : txLoading && transactions.length === 0 ? (
           <div className="py-4">
-            <LogisticsTableSkeleton rows={4} subtitle="Loading Cash Book Transactions..." />
+            <LogisticsTableSkeleton rows={4} subtitle="Loading Cashbook Transactions..." />
           </div>
         ) : filteredTransactions.length === 0 ? (
           <div className="p-12 text-center">
             <EmptyState
               icon={Wallet}
               title="No records found"
-              description="Click '+ Add New' to create your first entry."
+              description="Click '+ Cash IN' or '- Cash OUT' to record an entry."
             />
           </div>
         ) : (
@@ -1879,15 +2455,14 @@ function CashBooksContent() {
             <Table>
               <TableHeader>
                 <TableRow className="bg-slate-50/80 dark:bg-slate-800/50">
-                  <TableHead className="text-xs font-bold w-24">Date</TableHead>
-                  <TableHead className="text-xs font-bold w-28">Voucher / ID</TableHead>
-                  <TableHead className="text-xs font-bold">Details & Transport Linking</TableHead>
+                  <TableHead className="text-xs font-bold w-28">Date / ID</TableHead>
+                  <TableHead className="text-xs font-bold">Details &amp; Transport Linking</TableHead>
                   <TableHead className="text-xs font-bold">Party / Vendor</TableHead>
-                  <TableHead className="text-xs font-bold w-24">Mode</TableHead>
-                  <TableHead className="text-xs font-bold text-right text-emerald-600 dark:text-emerald-400 w-32">
+                  <TableHead className="text-xs font-bold w-20">Mode</TableHead>
+                  <TableHead className="text-xs font-bold text-right text-emerald-600 dark:text-emerald-400 w-28">
                     Cash IN (آمد)
                   </TableHead>
-                  <TableHead className="text-xs font-bold text-right text-rose-600 dark:text-rose-400 w-32">
+                  <TableHead className="text-xs font-bold text-right text-rose-600 dark:text-rose-400 w-28">
                     Cash OUT (خرچہ)
                   </TableHead>
                   <TableHead className="text-xs font-bold text-right font-mono w-32">
@@ -1899,8 +2474,9 @@ function CashBooksContent() {
               <TableBody>
                 {filteredTransactions.map((tx) => {
                   const isIn = tx.credit > 0;
-                  const isOut = tx.debit > 0;
                   const partyName = (tx.party || tx.accountPerson || "").trim();
+                  const runningBal = Number(tx.runningBalance ?? tx.balance ?? 0);
+                  const editCount = Array.isArray(tx.auditTrail) ? tx.auditTrail.length : 0;
                   return (
                     <TableRow
                       key={tx.id}
@@ -1911,20 +2487,31 @@ function CashBooksContent() {
                         highlightClass(tx.id) || highlightClass(tx.voucherNumber)
                       )}
                     >
-                      {/* Date */}
-                      <TableCell className="font-mono text-[11px] text-slate-600 dark:text-slate-300">
-                        {tx.date ? new Date(tx.date).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : "-"}
-                      </TableCell>
-
-                      {/* Voucher # */}
-                      <TableCell>
-                        <span className="font-mono font-bold text-[11px] text-slate-800 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded">
-                          {tx.voucherNumber || tx.id.slice(0, 8)}
-                        </span>
+                      {/* Date + Voucher ID stacked directly below */}
+                      <TableCell className="align-top whitespace-nowrap">
+                        <div className="font-mono text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                          {tx.date ? new Date(tx.date).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : "-"}
+                        </div>
+                        <div className="mt-1 flex items-center gap-1 flex-wrap">
+                          <span
+                            className="font-mono font-bold text-[10px] text-slate-800 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700"
+                            title="SPD Internal Voucher ID"
+                          >
+                            #{tx.voucherNumber || tx.id.slice(0, 8)}
+                          </span>
+                          {tx.supplierBillNumber && (
+                            <span
+                              className="font-mono text-[10px] text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 px-1.5 py-0.5 rounded border border-amber-200 dark:border-amber-800"
+                              title="Supplier Bill / Slip #"
+                            >
+                              Slip: {tx.supplierBillNumber}
+                            </span>
+                          )}
+                        </div>
                       </TableCell>
 
                       {/* Details & Transport Linking Badges */}
-                      <TableCell>
+                      <TableCell className="align-top">
                         <div className="space-y-1">
                           <div className="flex items-center gap-2 flex-wrap">
                             <p className="font-bold text-slate-900 dark:text-white text-xs">
@@ -1940,6 +2527,15 @@ function CashBooksContent() {
                                 <Paperclip className="w-3 h-3 text-amber-600" />
                                 <span>Receipt Proof</span>
                               </button>
+                            )}
+                            {editCount > 0 && (
+                              <span
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-bold bg-purple-50 text-purple-700 border border-purple-200"
+                                title={`Edited ${editCount} time(s)`}
+                              >
+                                <History className="w-2.5 h-2.5" />
+                                Edited
+                              </span>
                             )}
                           </div>
                           <div className="flex items-center gap-1.5 flex-wrap">
@@ -1957,7 +2553,13 @@ function CashBooksContent() {
                               </Badge>
                             )}
 
-                            {/* Transport badges */}
+                            {tx.isInternalTransfer && (
+                              <Badge variant="outline" className="text-[10px] px-1.5 py-0 bg-cyan-50 text-cyan-800 border-cyan-200">
+                                Transfer
+                              </Badge>
+                            )}
+
+                            {/* Transport & Document Badges */}
                             {tx.vehicleNumber && (
                               <Badge
                                 variant="outline"
@@ -1998,6 +2600,15 @@ function CashBooksContent() {
                               </Badge>
                             )}
 
+                            {tx.invoiceNumber && (
+                              <Badge
+                                variant="outline"
+                                className="text-[10px] px-1.5 py-0 bg-teal-50 text-teal-800 border-teal-200"
+                              >
+                                Bill: {tx.invoiceNumber}
+                              </Badge>
+                            )}
+
                             {tx.route && (
                               <span className="text-[10px] text-muted-foreground font-medium">
                                 ({tx.route})
@@ -2008,7 +2619,7 @@ function CashBooksContent() {
                       </TableCell>
 
                       {/* Party */}
-                      <TableCell>
+                      <TableCell className="align-top">
                         {partyName ? (
                           <button
                             type="button"
@@ -2025,39 +2636,56 @@ function CashBooksContent() {
                       </TableCell>
 
                       {/* Mode */}
-                      <TableCell>
-                        <span className="text-[11px] font-mono font-medium text-muted-foreground uppercase">
+                      <TableCell className="align-top">
+                        <span className="text-[11px] font-mono font-semibold text-muted-foreground uppercase whitespace-nowrap">
                           {tx.paymentMethod || "CASH"}
                         </span>
                       </TableCell>
 
                       {/* Cash IN (Green) */}
-                      <TableCell className="text-right font-mono font-bold text-emerald-600 dark:text-emerald-400">
+                      <TableCell className="align-top text-right font-mono font-bold text-emerald-600 dark:text-emerald-400 whitespace-nowrap">
                         {tx.credit > 0 ? `+Rs ${tx.credit.toLocaleString()}` : "-"}
                       </TableCell>
 
                       {/* Cash OUT (Red) */}
-                      <TableCell className="text-right font-mono font-bold text-rose-600 dark:text-rose-400">
+                      <TableCell className="align-top text-right font-mono font-bold text-rose-600 dark:text-rose-400 whitespace-nowrap">
                         {tx.debit > 0 ? `-Rs ${tx.debit.toLocaleString()}` : "-"}
                       </TableCell>
 
-                      {/* Running Balance */}
+                      {/* Running Balance (Actual chronological runningBalance) */}
                       <TableCell
                         className={cn(
-                          "text-right font-mono font-black",
-                          (tx.balance || 0) >= 0
+                          "align-top text-right font-mono font-black whitespace-nowrap",
+                          runningBal >= 0
                             ? "text-slate-900 dark:text-white"
                             : "text-rose-600 dark:text-rose-400"
                         )}
                       >
-                        Rs {(tx.balance || 0).toLocaleString()}
+                        Rs {runningBal.toLocaleString()}
                       </TableCell>
 
-                      {/* Actions */}
-                      <TableCell className="text-center whitespace-nowrap">
+                      {/* Actions: View Full Entry (Eye), Edit (Pencil), Print Party, Delete */}
+                      <TableCell className="align-top text-center whitespace-nowrap">
                         <div className="flex items-center justify-center gap-1">
-                          {/* Party Print / PDF Statement */}
-                          {partyName ? (
+                          <button
+                            type="button"
+                            onClick={() => setViewTx(tx)}
+                            className="p-1.5 rounded-md text-slate-600 hover:text-spd-blue hover:bg-blue-50 dark:text-slate-300 dark:hover:bg-blue-950/40 transition-colors"
+                            title="View Full Entry Details"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => openEditTx(tx)}
+                            className="p-1.5 rounded-md text-slate-600 hover:text-amber-700 hover:bg-amber-50 dark:text-slate-300 dark:hover:bg-amber-950/40 transition-colors"
+                            title="Edit Entry (Password Protected)"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                          </button>
+
+                          {partyName && (
                             <button
                               type="button"
                               onClick={() => handlePrintPartyStatement(partyName)}
@@ -2066,21 +2694,8 @@ function CashBooksContent() {
                             >
                               <Printer className="w-3.5 h-3.5" />
                             </button>
-                          ) : null}
+                          )}
 
-                          {/* Party Export Excel */}
-                          {partyName ? (
-                            <button
-                              type="button"
-                              onClick={() => handleExportPartyExcel(partyName)}
-                              className="p-1.5 rounded-md text-slate-500 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 transition-colors"
-                              title={`Export Ledger for ${partyName} (.xlsx)`}
-                            >
-                              <FileSpreadsheet className="w-3.5 h-3.5" />
-                            </button>
-                          ) : null}
-
-                          {/* Delete Transaction */}
                           <button
                             type="button"
                             onClick={() => setDeleteTx(tx)}
@@ -2103,17 +2718,19 @@ function CashBooksContent() {
       )}
 
       {/* ======================================================== */}
-      {/* DEDICATED A4 PRINTABLE CASH BOOK DAY LEDGER */}
+      {/* DEDICATED A4 PRINTABLE CASHBOOK STATEMENT */}
+      {/* ======================================================== */}
       <div
         id="cash-book-printable"
-        data-print-target="true"
+        data-print-target={printTarget === "BOOK" ? "true" : "false"}
         className={cn(
           printTarget === "BOOK" ? "print:block" : "print:hidden",
-          "printable-document hidden font-sans text-black p-4 space-y-3 bg-white"
+          "printable-document hidden font-sans text-black p-3 space-y-3 bg-white"
         )}
       >
         <PrintHeader
-          title={`Cash Book & Day Ledger: ${selectedBook?.name || "General Cash Book"}`}
+          companyName="SUPER PAK DATA WALE GOODS TRANSPORT CO."
+          title={`Cashbook Statement: ${selectedBook?.name || "Cashbook"}`}
           subtitle={
             (selectedBook?.city || selectedBook?.name || "").toLowerCase().includes("karachi")
               ? "Plot # 9, Gate No 1, Street No 4, Truck Stand, Hawksbay Road, Karachi, Pakistan. Tel: 021-32354575 / 0300-8266299"
@@ -2123,131 +2740,155 @@ function CashBooksContent() {
           station={
             (selectedBook?.city || selectedBook?.name || "").toLowerCase().includes("karachi")
               ? "Karachi Head Office — Hawksbay Truck Stand"
-              : "Lahore Office — Saggian Bypass"
+              : `${selectedBook?.station || selectedBook?.city || "Lahore"} Station`
           }
         />
 
         {/* Financial Summary Box */}
-        <div className="border border-slate-300 rounded-lg p-2.5 bg-slate-50/50">
-          <div className="grid grid-cols-4 gap-2 text-xs">
+        <div className="border border-black rounded p-2.5 bg-slate-50/70">
+          <div className="grid grid-cols-5 gap-2 text-[10px]">
             <div>
-              <span className="text-[10px] text-slate-500 block uppercase">Cash Book Title</span>
-              <span className="font-bold text-slate-900">{selectedBook?.name || "Cash Book"}</span>
+              <span className="text-[8.5px] text-slate-600 block uppercase font-bold">Cashbook Name</span>
+              <span className="font-black text-black">{selectedBook?.name || "Cashbook"}</span>
             </div>
             <div>
-              <span className="text-[10px] text-slate-500 block uppercase">Assigned Station</span>
-              <span className="font-bold text-slate-900">{selectedBook?.station || selectedBook?.city || "Lahore Station"}</span>
+              <span className="text-[8.5px] text-slate-600 block uppercase font-bold">Station</span>
+              <span className="font-bold text-black">{selectedBook?.station || selectedBook?.city || "-"}</span>
             </div>
             <div>
-              <span className="text-[10px] text-slate-500 block uppercase">Opening Balance</span>
-              <span className="font-semibold text-slate-800">{formatCurrency(selectedBook?.openingBalance || 0)}</span>
+              <span className="text-[8.5px] text-slate-600 block uppercase font-bold">Period / Range</span>
+              <span className="font-bold text-black">
+                {startDate || endDate ? `${startDate || "..."} to ${endDate || "..."}` : `Month: ${formatMonthLabel(selectedMonth)} (All)`}
+              </span>
             </div>
             <div>
-              <span className="text-[10px] text-slate-500 block uppercase">Net Current Balance</span>
-              <span className="font-black text-slate-900">{formatCurrency(selectedBook?.balance ?? selectedBook?.currentBalance ?? 0)}</span>
+              <span className="text-[8.5px] text-slate-600 block uppercase font-bold">Previous Month Bal</span>
+              <span className="font-bold font-mono text-black">
+                {formatCurrency(selectedBook?.previousMonthBalance ?? selectedBook?.openingBalance ?? 0)}
+              </span>
+            </div>
+            <div className="text-right">
+              <span className="text-[8.5px] text-slate-600 block uppercase font-bold">Closing Balance</span>
+              <span className="font-black font-mono text-black">
+                {formatCurrency(selectedBook?.currentBalance ?? selectedBook?.balance ?? 0)}
+              </span>
             </div>
           </div>
         </div>
 
-        {/* Financial KPI Cards */}
+        {/* Financial KPI Totals Bar */}
         {(() => {
           const printTotalIn = filteredTransactions.reduce((acc, t) => acc + (Number(t.credit) || 0), 0);
           const printTotalOut = filteredTransactions.reduce((acc, t) => acc + (Number(t.debit) || 0), 0);
-          const printNetBalance = (Number(selectedBook?.openingBalance) || 0) + printTotalIn - printTotalOut;
+          const printClosing = selectedBook?.currentBalance ?? ((Number(selectedBook?.openingBalance) || 0) + printTotalIn - printTotalOut);
 
           return (
-            <div className="grid grid-cols-3 gap-2 border border-slate-300 rounded-lg p-2 text-center bg-white">
+            <div className="grid grid-cols-4 gap-2 border border-black rounded p-2 text-center bg-white">
               <div>
-                <span className="text-[9px] uppercase font-bold text-emerald-600 block">Total Cash IN (آمد)</span>
-                <span className="text-sm font-black text-emerald-700">
+                <span className="text-[8.5px] uppercase font-bold text-slate-600 block">Opening Balance</span>
+                <span className="text-xs font-black font-mono text-black">
+                  {formatCurrency(selectedBook?.openingBalance || 0)}
+                </span>
+              </div>
+              <div>
+                <span className="text-[8.5px] uppercase font-bold text-emerald-700 block">Period Cash IN (آمد)</span>
+                <span className="text-xs font-black font-mono text-emerald-700">
                   +{formatCurrency(printTotalIn)}
                 </span>
               </div>
               <div>
-                <span className="text-[9px] uppercase font-bold text-rose-600 block">Total Cash OUT (خرچہ)</span>
-                <span className="text-sm font-black text-rose-700">
+                <span className="text-[8.5px] uppercase font-bold text-rose-700 block">Period Cash OUT (خرچہ)</span>
+                <span className="text-xs font-black font-mono text-rose-700">
                   -{formatCurrency(printTotalOut)}
                 </span>
               </div>
               <div>
-                <span className="text-[9px] uppercase font-bold text-slate-700 block">Net Day Balance (بقایا)</span>
-                <span className="text-sm font-black text-slate-900">
-                  {formatCurrency(printNetBalance)}
+                <span className="text-[8.5px] uppercase font-bold text-black block">Closing Balance (بقایا)</span>
+                <span className="text-xs font-black font-mono text-black">
+                  {formatCurrency(printClosing)}
                 </span>
               </div>
             </div>
           );
         })()}
 
-        {/* Transactions Table - 100% fixed auto-fit */}
-        <div className="w-full overflow-hidden">
-          <p className="text-[11px] font-black uppercase text-slate-800 mb-1">
-            Day Book Itemized Transaction Register ({filteredTransactions.length} Entries)
+        {/* Itemized Financial Statement Table */}
+        <div className="w-full">
+          <p className="text-[10px] font-black uppercase text-black mb-1">
+            Cashbook Ledger Statement ({filteredTransactions.length} Entries)
           </p>
           <table
-            className="w-full border-collapse border border-black text-[9px] table-fixed"
+            className="w-full border-collapse border border-black text-[8.5px] table-fixed"
             style={{ width: "100%", tableLayout: "fixed" }}
           >
             <colgroup>
-              <col style={{ width: "11%" }} />
-              <col style={{ width: "12%" }} />
-              <col style={{ width: "23%" }} />
+              <col style={{ width: "10%" }} />
+              <col style={{ width: "9%" }} />
+              <col style={{ width: "26%" }} />
               <col style={{ width: "15%" }} />
-              <col style={{ width: "13%" }} />
-              <col style={{ width: "8%" }} />
               <col style={{ width: "8%" }} />
               <col style={{ width: "10%" }} />
+              <col style={{ width: "10%" }} />
+              <col style={{ width: "12%" }} />
             </colgroup>
             <thead>
-              <tr className="bg-slate-100 text-black text-center font-bold">
-                <th className="border border-black p-1">Date</th>
-                <th className="border border-black p-1">Voucher #</th>
-                <th className="border border-black p-1 text-left">Description</th>
+              <tr className="bg-slate-100 text-black font-bold">
+                <th className="border border-black p-1 text-center">Date</th>
+                <th className="border border-black p-1 text-center">Voucher ID</th>
+                <th className="border border-black p-1 text-left">Description &amp; Transport Link</th>
                 <th className="border border-black p-1 text-left">Party / Vendor</th>
-                <th className="border border-black p-1">Vehicle / Ref</th>
+                <th className="border border-black p-1 text-center">Mode</th>
                 <th className="border border-black p-1 text-right text-emerald-700">Cash IN</th>
                 <th className="border border-black p-1 text-right text-rose-700">Cash OUT</th>
-                <th className="border border-black p-1 text-right">Balance</th>
+                <th className="border border-black p-1 text-right">Running Bal</th>
               </tr>
             </thead>
             <tbody>
-              {filteredTransactions.map((tx: any, idx: number) => (
-                <tr key={tx.id || idx} className={idx % 2 === 0 ? "bg-white" : "bg-slate-50/50"}>
-                  <td className="border border-black p-1 text-center whitespace-nowrap font-mono text-[8.5px] truncate">
-                    {tx.date ? new Date(tx.date).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : "-"}
-                  </td>
-                  <td className="border border-black p-1 font-mono font-bold text-slate-800 truncate">
-                    {tx.voucherNumber || tx.id?.slice(0, 8)}
-                  </td>
-                  <td className="border border-black p-1 truncate">
-                    <div className="font-semibold text-slate-900 truncate">{tx.description || tx.category}</div>
-                    <div className="text-[8px] text-slate-500 truncate">{tx.category} • {tx.paymentMethod || "CASH"}</div>
-                  </td>
-                  <td className="border border-black p-1 font-medium truncate">
-                    {tx.party || tx.accountPerson || "—"}
-                  </td>
-                  <td className="border border-black p-1 font-mono text-[8.5px] truncate">
-                    {tx.vehicleNumber || tx.driverName || tx.challanNumber ? (
-                      <div className="truncate">
-                        {tx.vehicleNumber && <span className="font-bold">{tx.vehicleNumber} </span>}
-                        {tx.driverName && <span>({tx.driverName}) </span>}
+              {filteredTransactions.map((tx: any, idx: number) => {
+                const rb = Number(tx.runningBalance ?? tx.balance ?? 0);
+                return (
+                  <tr key={tx.id || idx} className={idx % 2 === 0 ? "bg-white" : "bg-slate-50/50"}>
+                    <td className="border border-black p-1 text-center font-mono text-[8px]">
+                      {tx.date ? new Date(tx.date).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : "-"}
+                    </td>
+                    <td className="border border-black p-1 text-center font-mono font-bold text-black">
+                      <div>#{tx.voucherNumber || tx.id?.slice(0, 8)}</div>
+                      {tx.supplierBillNumber && (
+                        <div className="text-[7.5px] font-normal text-slate-600">Slip: {tx.supplierBillNumber}</div>
+                      )}
+                    </td>
+                    <td className="border border-black p-1 align-top">
+                      <div className="font-semibold text-black leading-snug">{tx.description || tx.category}</div>
+                      <div className="text-[7.5px] text-slate-600 leading-tight mt-0.5">
+                        {tx.category}
+                        {tx.vehicleNumber ? ` • Veh: ${tx.vehicleNumber}` : ""}
+                        {tx.driverName ? ` • Drv: ${tx.driverName}` : ""}
+                        {tx.challanNumber ? ` • Chl: ${tx.challanNumber}` : ""}
+                        {tx.biltyNumber ? ` • Blt: ${tx.biltyNumber}` : ""}
+                        {tx.invoiceNumber ? ` • Bill: ${tx.invoiceNumber}` : ""}
                       </div>
-                    ) : "—"}
-                  </td>
-                  <td className="border border-black p-1 text-right font-mono font-bold text-emerald-700 truncate">
-                    {tx.credit > 0 ? formatCurrency(tx.credit) : "—"}
-                  </td>
-                  <td className="border border-black p-1 text-right font-mono font-bold text-rose-700 truncate">
-                    {tx.debit > 0 ? formatCurrency(tx.debit) : "—"}
-                  </td>
-                  <td className="border border-black p-1 text-right font-mono font-black text-slate-900 truncate">
-                    {formatCurrency(tx.balance || 0)}
-                  </td>
-                </tr>
-              ))}
+                    </td>
+                    <td className="border border-black p-1 font-medium text-black">
+                      {tx.party || tx.accountPerson || "—"}
+                    </td>
+                    <td className="border border-black p-1 text-center font-mono uppercase text-[8px]">
+                      {tx.paymentMethod || "CASH"}
+                    </td>
+                    <td className="border border-black p-1 text-right font-mono font-bold text-emerald-700">
+                      {tx.credit > 0 ? formatCurrency(tx.credit) : "—"}
+                    </td>
+                    <td className="border border-black p-1 text-right font-mono font-bold text-rose-700">
+                      {tx.debit > 0 ? formatCurrency(tx.debit) : "—"}
+                    </td>
+                    <td className="border border-black p-1 text-right font-mono font-black text-black">
+                      {formatCurrency(rb)}
+                    </td>
+                  </tr>
+                );
+              })}
               {filteredTransactions.length === 0 && (
                 <tr>
-                  <td colSpan={8} className="border border-black p-3 text-center text-slate-400 italic">
+                  <td colSpan={8} className="border border-black p-3 text-center text-slate-500 italic">
                     No cash transactions recorded for this period.
                   </td>
                 </tr>
@@ -2257,19 +2898,19 @@ function CashBooksContent() {
               {(() => {
                 const totalIn = filteredTransactions.reduce((acc, t) => acc + (Number(t.credit) || 0), 0);
                 const totalOut = filteredTransactions.reduce((acc, t) => acc + (Number(t.debit) || 0), 0);
-                const netBal = (Number(selectedBook?.openingBalance) || 0) + totalIn - totalOut;
+                const netBal = selectedBook?.currentBalance ?? ((Number(selectedBook?.openingBalance) || 0) + totalIn - totalOut);
                 return (
                   <tr className="bg-slate-100 font-black border-t-2 border-black text-[9px]">
                     <td colSpan={5} className="p-1 text-right uppercase text-black">
-                      Register Totals ({filteredTransactions.length}):
+                      Period Totals ({filteredTransactions.length} entries):
                     </td>
-                    <td className="p-1 text-right font-mono text-emerald-700 truncate">
+                    <td className="p-1 text-right font-mono text-emerald-700">
                       +{formatCurrency(totalIn)}
                     </td>
-                    <td className="p-1 text-right font-mono text-rose-700 truncate">
+                    <td className="p-1 text-right font-mono text-rose-700">
                       -{formatCurrency(totalOut)}
                     </td>
-                    <td className="p-1 text-right font-mono text-slate-900 truncate">
+                    <td className="p-1 text-right font-mono text-black">
                       {formatCurrency(netBal)}
                     </td>
                   </tr>
@@ -2280,7 +2921,7 @@ function CashBooksContent() {
         </div>
 
         <PrintFooter
-          notes="Official Day Book & Transport Cash Ledger generated from Super Pak Data Goods Transport Co. Core Accounting System. All cash collections and operational expenses must match physical voucher receipts."
+          notes="Official Cashbook Ledger generated from Super Pak Data Wale Goods Transport Co. Accounting System. Printed totals & running balances reflect verified ledger records."
           preparedByLabel="Prepared By"
           checkedByLabel="Checked By"
           authorizedLabel="Authorized Signature"
@@ -2290,9 +2931,9 @@ function CashBooksContent() {
       {/* ======================================================== */}
       {/* DEDICATED A4 PRINTABLE PARTY STATEMENT */}
       {/* ======================================================== */}
-      <div 
-        id="party-statement-printable" 
-        data-print-target="true"
+      <div
+        id="party-statement-printable"
+        data-print-target={printTarget === "PARTY" && !!partyStatementModal ? "true" : "false"}
         className={cn(
           printTarget === "PARTY" && partyStatementModal ? "print:block" : "print:hidden",
           "printable-document hidden font-sans text-black p-4 space-y-3 bg-white"
@@ -2462,83 +3103,125 @@ function CashBooksContent() {
       {/* MODAL 1: + CASH IN (AAMAD) */}
       {/* ======================================================== */}
       <Dialog open={cashInModalOpen} onOpenChange={setCashInModalOpen}>
-        <DialogContent className="sm:max-w-[560px] max-h-[85vh] overflow-y-auto overflow-x-visible p-6 pb-28">
+        <DialogContent className="sm:max-w-[600px] max-h-[88vh] overflow-y-auto overflow-x-visible p-6 pb-8">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-emerald-600">
-              <div className="p-1.5 rounded-lg bg-emerald-100 dark:bg-emerald-950 text-emerald-600">
-                <ArrowDownLeft className="w-5 h-5" />
+            <DialogTitle className="flex items-center justify-between gap-2 text-emerald-600 pr-6">
+              <div className="flex items-center gap-2">
+                <div className="p-1.5 rounded-lg bg-emerald-100 dark:bg-emerald-950 text-emerald-600">
+                  <ArrowDownLeft className="w-5 h-5" />
+                </div>
+                <span>Record Cash IN (+ آمد)</span>
               </div>
-              <span>Record Cash IN (+ آمد)</span>
+              <Badge variant="outline" className="font-mono text-[11px] bg-emerald-50 text-emerald-700 border-emerald-200">
+                SPD Voucher #{selectedBook?.nextVoucherNumber ?? 1} (Auto)
+              </Badge>
             </DialogTitle>
             <DialogDescription>
-              Record incoming money, freight collections, or customer payments to {selectedBook?.name}
+              Record incoming freight collections, customer receipts, or inflows into {selectedBook?.name}
             </DialogDescription>
           </DialogHeader>
 
           <form onSubmit={handleSaveCashIn} className="space-y-4">
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <Label className="text-xs font-bold">Date *</Label>
-                <Input
-                  type="date"
-                  required
-                  value={txFormData.date}
-                  onChange={(e) => setTxFormData({ ...txFormData, date: e.target.value })}
-                  className="h-9 text-xs mt-1"
-                />
+            {/* 1. Transaction Info: Date + Receipt Ref below Date | Amount */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-xl bg-slate-50/70 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-800">
+              <div className="space-y-2.5">
+                <div>
+                  <Label className="text-xs font-bold">Date *</Label>
+                  <Input
+                    type="date"
+                    required
+                    value={txFormData.date}
+                    onChange={(e) => setTxFormData({ ...txFormData, date: e.target.value })}
+                    className="h-9 text-xs mt-1 bg-background"
+                  />
+                </div>
+                <div>
+                  <Label className="text-xs font-bold">Customer Receipt / Slip # (Optional)</Label>
+                  <Input
+                    placeholder="External slip / cheque / deposit ref"
+                    value={txFormData.supplierBillNumber}
+                    onChange={(e) => setTxFormData({ ...txFormData, supplierBillNumber: e.target.value })}
+                    className="h-9 text-xs mt-1 bg-background font-mono"
+                  />
+                </div>
               </div>
 
               <div>
                 <Label className="text-xs font-bold text-emerald-700 dark:text-emerald-400">
-                  Amount (PKR) *
+                  Amount Received (PKR) *
                 </Label>
                 <Input
                   type="number"
                   required
                   min="1"
                   step="any"
-                  placeholder=""
+                  placeholder="Enter amount"
                   value={txFormData.amount}
                   onChange={(e) => setTxFormData({ ...txFormData, amount: e.target.value })}
-                  className="h-9 text-sm font-mono font-bold border-emerald-300 focus-visible:ring-emerald-500 mt-1"
+                  className="h-10 text-base font-mono font-black border-emerald-300 focus-visible:ring-emerald-500 mt-1 bg-background"
                 />
+                <p className="text-[10px] text-muted-foreground mt-1.5">
+                  SPD Voucher ID <span className="font-mono font-bold">#{selectedBook?.nextVoucherNumber ?? 1}</span> will be assigned sequentially on save.
+                </p>
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            {/* 2. Category & Payment Mode with + Add */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <Label className="text-xs font-bold">Category</Label>
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs font-bold">Category *</Label>
+                  <button
+                    type="button"
+                    onClick={() => setAddOptionModal({ open: true, optionType: "cashInCategory", value: "", saving: false })}
+                    className="text-[10px] font-bold text-spd-blue hover:underline"
+                  >
+                    + Add Category
+                  </button>
+                </div>
                 <HybridCombobox
                   value={txFormData.category}
                   onChange={(val) => setTxFormData({ ...txFormData, category: val })}
-                  options={CASH_IN_CATEGORIES.map((c) => ({ value: c, label: c }))}
+                  options={allCashInCategories.map((c) => ({ value: c, label: c }))}
                   className="mt-1"
                 />
               </div>
 
               <div>
-                <Label className="text-xs font-bold">Payment Mode</Label>
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs font-bold">Payment Mode</Label>
+                  <button
+                    type="button"
+                    onClick={() => setAddOptionModal({ open: true, optionType: "paymentMode", value: "", saving: false })}
+                    className="text-[10px] font-bold text-spd-blue hover:underline"
+                  >
+                    + Add Mode
+                  </button>
+                </div>
                 <select
                   value={txFormData.paymentMethod}
                   onChange={(e) => setTxFormData({ ...txFormData, paymentMethod: e.target.value })}
-                  className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
+                  className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1 font-medium"
                 >
-                  <option value="CASH">CASH (نقدی)</option>
-                  <option value="BANK">BANK TRANSFER</option>
-                  <option value="CHEQUE">CHEQUE</option>
-                  <option value="ONLINE">ONLINE / JAZZCASH / EASYPAISA</option>
+                  {allPaymentModes.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>
 
-            {/* Linked Account Routing for Cash IN */}
-            <div className="p-3 bg-emerald-50/50 dark:bg-emerald-950/20 rounded-xl border border-emerald-200/70 dark:border-emerald-900/50 space-y-2.5">
+            {/* 3. Account Routing + Genuine Customer & Unpaid Bilty / Invoice Selection */}
+            <div className="p-3.5 bg-emerald-50/50 dark:bg-emerald-950/20 rounded-xl border border-emerald-200/70 dark:border-emerald-900/50 space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <Label className="text-[11px] font-bold">Source Account Ledger</Label>
                   <select
                     value={txFormData.targetAccountType}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      setCustomerBills([]);
+                      setCustomerBillsError(null);
                       setTxFormData({
                         ...txFormData,
                         targetAccountType: e.target.value,
@@ -2546,8 +3229,13 @@ function CashBooksContent() {
                         targetAccountName: "",
                         customerId: "",
                         driverId: "",
-                      })
-                    }
+                        biltyId: "",
+                        biltyNumber: "",
+                        invoiceId: "",
+                        invoiceNumber: "",
+                        party: "",
+                      });
+                    }}
                     className="w-full h-9 rounded-md border border-input bg-background px-2.5 text-xs mt-1"
                   >
                     <option value="CUSTOMER">Customer Payment / Receivable</option>
@@ -2558,28 +3246,49 @@ function CashBooksContent() {
 
                 {txFormData.targetAccountType === "CUSTOMER" && (
                   <div>
-                    <Label className="text-[11px] font-bold">Select Customer Account</Label>
-                    <select
-                      value={txFormData.customerId}
-                      onChange={(e) => {
-                        const cust = customers.find((c) => c.id === e.target.value);
-                        setTxFormData({
-                          ...txFormData,
-                          customerId: e.target.value,
-                          targetAccountId: e.target.value,
-                          targetAccountName: cust ? (cust.companyName || cust.name) : "",
-                          party: cust ? (cust.companyName || cust.name) : txFormData.party,
-                        });
-                      }}
-                      className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
-                    >
-                      <option value="">-- Select Customer --</option>
-                      {customers.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.companyName || c.name} ({c.city || "Client"})
+                    <div className="flex items-center justify-between">
+                      <Label className="text-[11px] font-bold">Select Customer Account *</Label>
+                      {customerLoadError && (
+                        <button type="button" onClick={fetchDropdownData} className="text-[10px] font-bold text-rose-600 underline">
+                          Retry Load
+                        </button>
+                      )}
+                    </div>
+                    {customerLoadError ? (
+                      <div className="mt-1 p-2 rounded-md bg-rose-50 border border-rose-200 text-[11px] text-rose-700 font-semibold">
+                        {customerLoadError}
+                      </div>
+                    ) : (
+                      <select
+                        value={txFormData.customerId}
+                        onChange={(e) => {
+                          const cid = e.target.value;
+                          const cust = customers.find((c) => c.id === cid);
+                          setTxFormData({
+                            ...txFormData,
+                            customerId: cid,
+                            targetAccountId: cid,
+                            targetAccountName: cust ? (cust.companyName || cust.name) : "",
+                            party: cust ? (cust.companyName || cust.name) : "",
+                            biltyId: "",
+                            biltyNumber: "",
+                            invoiceId: "",
+                            invoiceNumber: "",
+                          });
+                          loadCustomerBills(cid);
+                        }}
+                        className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1 font-medium"
+                      >
+                        <option value="">
+                          {customers.length === 0 ? "-- Loading Customers... --" : `-- Select Customer (${customers.length} active) --`}
                         </option>
-                      ))}
-                    </select>
+                        {customers.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.companyName || c.name} {c.city ? `(${c.city})` : ""}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                   </div>
                 )}
 
@@ -2596,7 +3305,7 @@ function CashBooksContent() {
                           driverName: drv ? drv.name : "",
                           targetAccountId: e.target.value,
                           targetAccountName: drv ? drv.name : "",
-                          party: drv ? drv.name : txFormData.party,
+                          party: drv ? drv.name : "",
                         });
                       }}
                       className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
@@ -2611,72 +3320,110 @@ function CashBooksContent() {
                   </div>
                 )}
               </div>
+
+              {/* Dependent Customer Unpaid Bilties / Invoices */}
+              {txFormData.targetAccountType === "CUSTOMER" && txFormData.customerId && (
+                <div className="pt-2 border-t border-emerald-200/60 dark:border-emerald-800/50 space-y-2">
+                  <Label className="text-[11px] font-bold flex items-center justify-between">
+                    <span>Link Customer Bilty / Invoice #</span>
+                    {customerBillsLoading && <span className="text-[10px] text-emerald-700 font-normal">Loading customer Bilties...</span>}
+                  </Label>
+
+                  {customerBillsError ? (
+                    <div className="p-2 rounded bg-rose-50 border border-rose-200 text-[11px] text-rose-700 flex items-center justify-between">
+                      <span>{customerBillsError}</span>
+                      <button type="button" onClick={() => loadCustomerBills(txFormData.customerId)} className="underline font-bold">
+                        Retry
+                      </button>
+                    </div>
+                  ) : customerBills.length === 0 && !customerBillsLoading ? (
+                    <div className="p-2.5 rounded-lg bg-white/80 dark:bg-slate-900/50 border border-emerald-200/70 text-[11px] text-muted-foreground">
+                      No unpaid Bilties or Invoices found for this customer. You can still record an on-account payment.
+                    </div>
+                  ) : (
+                    <>
+                      <select
+                        value={txFormData.biltyId}
+                        onChange={(e) => {
+                          const bill = customerBills.find((b) => b.biltyId === e.target.value);
+                          setTxFormData({
+                            ...txFormData,
+                            biltyId: e.target.value,
+                            biltyNumber: bill?.biltyNumber || "",
+                            invoiceId: bill?.invoiceId || "",
+                            invoiceNumber: bill?.invoiceNumber || "",
+                            description: bill && !txFormData.description
+                              ? `Receipt for Bilty #${bill.biltyNumber}${bill.invoiceNumber ? ` (Bill ${bill.invoiceNumber})` : ""}`
+                              : txFormData.description,
+                          });
+                        }}
+                        className="w-full h-9 rounded-md border border-emerald-300 bg-background px-3 text-xs font-medium"
+                      >
+                        <option value="">-- On Account (Or choose specific Bilty / Bill) --</option>
+                        {customerBills.map((b) => (
+                          <option key={b.biltyId} value={b.biltyId}>
+                            Bilty #{b.biltyNumber} • {b.invoiceNumber ? `Bill: ${b.invoiceNumber}` : "No Invoice Linked"} • Rem: Rs {Number(b.remainingBalance || 0).toLocaleString()} (of Rs {Number(b.totalAmount || 0).toLocaleString()})
+                          </option>
+                        ))}
+                      </select>
+
+                      {txFormData.biltyId && (() => {
+                        const selectedBill = customerBills.find((b) => b.biltyId === txFormData.biltyId);
+                        if (!selectedBill) return null;
+                        const amtPaying = parseFloat(txFormData.amount) || 0;
+                        const afterRem = Math.max(0, Number(selectedBill.remainingBalance || 0) - amtPaying);
+                        return (
+                          <div className="grid grid-cols-4 gap-2 p-2 rounded-lg bg-white dark:bg-slate-900 border border-emerald-200 text-[10px]">
+                            <div>
+                              <span className="text-muted-foreground block">Bilty / Bill #</span>
+                              <span className="font-mono font-bold">
+                                #{selectedBill.biltyNumber} {selectedBill.invoiceNumber ? `/ ${selectedBill.invoiceNumber}` : "(No Invoice)"}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-muted-foreground block">Billed Freight</span>
+                              <span className="font-mono font-bold">Rs {Number(selectedBill.totalAmount || 0).toLocaleString()}</span>
+                            </div>
+                            <div>
+                              <span className="text-muted-foreground block">Outstanding</span>
+                              <span className="font-mono font-bold text-rose-600">Rs {Number(selectedBill.remainingBalance || 0).toLocaleString()}</span>
+                            </div>
+                            <div>
+                              <span className="text-muted-foreground block">After Receipt</span>
+                              <span className="font-mono font-black text-emerald-700">Rs {afterRem.toLocaleString()}</span>
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </>
+                  )}
+                </div>
+              )}
             </div>
 
-            {/* Payer Name */}
-            <div className="grid grid-cols-1 gap-3">
+            {/* Payer Name only needed when Direct Counter / NONE is chosen */}
+            {txFormData.targetAccountType === "NONE" && (
               <div>
-                <Label className="text-xs font-bold">Party / Payer Name</Label>
-                <HybridCombobox
-                  value={txFormData.party}
-                  onChange={(val) => setTxFormData({ ...txFormData, party: val })}
-                  options={customers.map((c) => ({
-                    value: c.companyName || c.name,
-                    label: c.companyName || c.name,
-                    sublabel: c.city || "Client",
-                  }))}
-                  className="mt-1"
-                />
-              </div>
-            </div>
-
-            {/* Bilty Reference */}
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <Label className="text-xs font-bold">Link Bilty # (Optional)</Label>
-                <select
-                  value={txFormData.biltyId}
-                  onChange={(e) => {
-                    const blt = bilties.find((b) => b.id === e.target.value);
-                    setTxFormData({
-                      ...txFormData,
-                      biltyId: e.target.value,
-                      biltyNumber: blt ? blt.biltyNumber : "",
-                    });
-                  }}
-                  className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
-                >
-                  <option value="">-- None --</option>
-                  {bilties.slice(0, 30).map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.biltyNumber} ({b.origin} → {b.destination})
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <Label className="text-xs font-bold">Voucher / Receipt #</Label>
+                <Label className="text-xs font-bold">Party / Payer Name (Optional)</Label>
                 <Input
-                  placeholder=""
-                  value={txFormData.voucherNumber}
-                  onChange={(e) => setTxFormData({ ...txFormData, voucherNumber: e.target.value })}
+                  placeholder="Who paid cash?"
+                  value={txFormData.party}
+                  onChange={(e) => setTxFormData({ ...txFormData, party: e.target.value })}
                   className="h-9 text-xs mt-1"
                 />
               </div>
-            </div>
+            )}
 
             <div>
               <Label className="text-xs font-bold">Description / Remarks</Label>
               <Input
-                placeholder=""
+                placeholder="Payment description or notes"
                 value={txFormData.description}
                 onChange={(e) => setTxFormData({ ...txFormData, description: e.target.value })}
                 className="h-9 text-xs mt-1"
               />
             </div>
 
-            {/* Voucher Attachment */}
             <VoucherImageAttachment
               value={txFormData.attachment}
               onChange={(val) => setTxFormData({ ...txFormData, attachment: val })}
@@ -2698,7 +3445,7 @@ function CashBooksContent() {
                 className="bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold"
               >
                 {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />}
-                Confirm Cash IN (+ آمد)
+                Save Cash IN (+ آمد)
               </Button>
             </DialogFooter>
           </form>
@@ -2706,84 +3453,127 @@ function CashBooksContent() {
       </Dialog>
 
       {/* ======================================================== */}
-      {/* MODAL 2: - CASH OUT (KHARCHA) WITH TRANSPORT LINKING */}
+      {/* MODAL 2: - CASH OUT (KHARCHA) — ORGANIZED & FAST ENTRY */}
       {/* ======================================================== */}
       <Dialog open={cashOutModalOpen} onOpenChange={setCashOutModalOpen}>
-        <DialogContent className="sm:max-w-[640px] max-h-[85vh] overflow-y-auto overflow-x-visible p-6 pb-28">
+        <DialogContent className="sm:max-w-[660px] max-h-[88vh] overflow-y-auto overflow-x-visible p-6 pb-8">
           <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-rose-600">
-              <div className="p-1.5 rounded-lg bg-rose-100 dark:bg-rose-950 text-rose-600">
-                <ArrowUpRight className="w-5 h-5" />
+            <DialogTitle className="flex items-center justify-between gap-2 text-rose-600 pr-6">
+              <div className="flex items-center gap-2">
+                <div className="p-1.5 rounded-lg bg-rose-100 dark:bg-rose-950 text-rose-600">
+                  <ArrowUpRight className="w-5 h-5" />
+                </div>
+                <span>Record Cash OUT (- خرچہ / Adaigi)</span>
               </div>
-              <span>Record Cash OUT (- خرچہ / Adaigi)</span>
+              <Badge variant="outline" className="font-mono text-[11px] bg-rose-50 text-rose-700 border-rose-200">
+                SPD Voucher #{selectedBook?.nextVoucherNumber ?? 1} (Auto)
+              </Badge>
             </DialogTitle>
             <DialogDescription>
-              Record diesel, driver advance, trip expenses, or maintenance from {selectedBook?.name}
+              Recording expense from {selectedBook?.name}
             </DialogDescription>
           </DialogHeader>
 
           <form onSubmit={handleSaveCashOut} className="space-y-4">
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <Label className="text-xs font-bold">Date *</Label>
-                <Input
-                  type="date"
-                  required
-                  value={txFormData.date}
-                  onChange={(e) => setTxFormData({ ...txFormData, date: e.target.value })}
-                  className="h-9 text-xs mt-1"
-                />
-              </div>
+            {/* Section 1: Transaction Information (Voucher/Slip # directly under Date, Amount highlighted) */}
+            <div className="p-3.5 rounded-xl bg-slate-50/70 dark:bg-slate-900/40 border border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-2.5">
+                  <div>
+                    <Label className="text-xs font-bold">Date *</Label>
+                    <Input
+                      type="date"
+                      required
+                      value={txFormData.date}
+                      onChange={(e) => setTxFormData({ ...txFormData, date: e.target.value })}
+                      className="h-9 text-xs mt-1 bg-background"
+                    />
+                  </div>
+                  <div>
+                    <Label className="text-xs font-bold">Supplier Bill / Slip # (Optional)</Label>
+                    <Input
+                      placeholder="Pump / shop bill # (separate from SPD Voucher)"
+                      value={txFormData.supplierBillNumber}
+                      onChange={(e) => setTxFormData({ ...txFormData, supplierBillNumber: e.target.value })}
+                      className="h-9 text-xs mt-1 bg-background font-mono"
+                    />
+                  </div>
+                </div>
 
-              <div>
-                <Label className="text-xs font-bold text-rose-700 dark:text-rose-400">
-                  Amount (PKR) *
-                </Label>
-                <Input
-                  type="number"
-                  required
-                  min="1"
-                  step="any"
-                  placeholder=""
-                  value={txFormData.amount}
-                  onChange={(e) => setTxFormData({ ...txFormData, amount: e.target.value })}
-                  className="h-9 text-sm font-mono font-bold border-rose-300 focus-visible:ring-rose-500 mt-1"
-                />
+                <div>
+                  <Label className="text-xs font-bold text-rose-700 dark:text-rose-400">
+                    Amount (PKR) *
+                  </Label>
+                  <Input
+                    ref={amountInputRef}
+                    type="number"
+                    required
+                    min="1"
+                    step="any"
+                    placeholder="Enter expense amount"
+                    value={txFormData.amount}
+                    onChange={(e) => setTxFormData({ ...txFormData, amount: e.target.value })}
+                    className="h-10 text-base font-mono font-black border-rose-300 focus-visible:ring-rose-500 mt-1 bg-background"
+                  />
+                  <p className="text-[10px] text-muted-foreground mt-1.5">
+                    Book Balance: <span className="font-mono font-bold">Rs {(selectedBook?.currentBalance || 0).toLocaleString()}</span> • Auto Voucher: <span className="font-mono font-bold">#{selectedBook?.nextVoucherNumber ?? 1}</span>
+                  </p>
+                </div>
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            {/* Section 2: Category & Payment Mode neatly aligned */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <Label className="text-xs font-bold">Category *</Label>
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs font-bold">Category *</Label>
+                  <button
+                    type="button"
+                    onClick={() => setAddOptionModal({ open: true, optionType: "cashOutCategory", value: "", saving: false })}
+                    className="text-[10px] font-bold text-spd-blue hover:underline"
+                  >
+                    + Add Category
+                  </button>
+                </div>
                 <HybridCombobox
                   value={txFormData.category}
                   onChange={(val) => setTxFormData({ ...txFormData, category: val })}
-                  options={CASH_OUT_CATEGORIES.map((c) => ({ value: c, label: c }))}
+                  options={allCashOutCategories.map((c) => ({ value: c, label: c }))}
                   className="mt-1"
                 />
               </div>
 
               <div>
-                <Label className="text-xs font-bold">Payment Mode</Label>
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs font-bold">Payment Mode</Label>
+                  <button
+                    type="button"
+                    onClick={() => setAddOptionModal({ open: true, optionType: "paymentMode", value: "", saving: false })}
+                    className="text-[10px] font-bold text-spd-blue hover:underline"
+                  >
+                    + Add Mode
+                  </button>
+                </div>
                 <select
                   value={txFormData.paymentMethod}
                   onChange={(e) => setTxFormData({ ...txFormData, paymentMethod: e.target.value })}
-                  className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
+                  className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1 font-medium"
                 >
-                  <option value="CASH">CASH (نقدی)</option>
-                  <option value="BANK">BANK TRANSFER</option>
-                  <option value="CHEQUE">CHEQUE</option>
-                  <option value="ONLINE">ONLINE / PETROL CARD</option>
+                  {allPaymentModes.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>
 
-            {/* LINKED ACCOUNT TARGET & EXPENSE FOLDER */}
+            {/* Section 3: Account Routing & Folder */}
             <div className="p-3.5 bg-amber-50/60 dark:bg-amber-950/20 rounded-xl border border-amber-200/80 dark:border-amber-900/50 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100">
                   <ArrowLeftRight className="w-3.5 h-3.5 text-amber-600" />
-                  <span>Route Payment To Account (Auto-Updates Sub-Ledger)</span>
+                  <span>Account Routing (Sub-Ledger Sync)</span>
                 </div>
                 <Button
                   type="button"
@@ -2809,6 +3599,7 @@ function CashBooksContent() {
                         targetAccountId: "",
                         targetAccountName: "",
                         targetCashBookId: "",
+                        party: "",
                         expenseFolder: nextType === "CASH_BOOK_TRANSFER" ? "Internal Transfer" : txFormData.expenseFolder,
                         category: nextType === "CASH_BOOK_TRANSFER" ? "Inter-Cash-Book Transfer" : txFormData.category,
                       });
@@ -2824,7 +3615,7 @@ function CashBooksContent() {
                 </div>
 
                 <div>
-                  <Label className="text-[11px] font-bold">Expense Folder (For Reports)</Label>
+                  <Label className="text-[11px] font-bold">Expense Folder (Reports)</Label>
                   <select
                     value={txFormData.expenseFolder}
                     onChange={(e) => setTxFormData({ ...txFormData, expenseFolder: e.target.value })}
@@ -2854,7 +3645,7 @@ function CashBooksContent() {
                         targetAccountName: d?.name || "",
                         driverId: e.target.value,
                         driverName: d?.name || "",
-                        party: d?.name || txFormData.party,
+                        party: d?.name || "",
                       });
                     }}
                     className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
@@ -2881,7 +3672,7 @@ function CashBooksContent() {
                         targetAccountId: mv?.id || e.target.value,
                         targetAccountName: mv?.vehicleNumber || "",
                         vehicleNumber: mv?.vehicleNumber || "",
-                        party: mv?.brokerName || mv?.ownerName || mv?.vehicleNumber || txFormData.party,
+                        party: mv?.brokerName || mv?.ownerName || mv?.vehicleNumber || "",
                       });
                     }}
                     className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
@@ -2933,6 +3724,7 @@ function CashBooksContent() {
                         targetAccountName: v?.vehicleNumber || "",
                         vehicleId: e.target.value,
                         vehicleNumber: v?.vehicleNumber || "",
+                        party: v?.vehicleNumber || "",
                       });
                     }}
                     className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
@@ -3028,7 +3820,7 @@ function CashBooksContent() {
 
               {txFormData.targetAccountType === "CASH_BOOK_TRANSFER" && (
                 <div>
-                  <Label className="text-[11px] font-bold text-spd-blue">Destination Cash Book (Receives Cash IN automatically) *</Label>
+                  <Label className="text-[11px] font-bold text-spd-blue">Destination Cashbook (Receives paired Cash IN automatically) *</Label>
                   <select
                     value={txFormData.targetCashBookId}
                     onChange={(e) => {
@@ -3043,9 +3835,9 @@ function CashBooksContent() {
                     }}
                     className="w-full h-9 rounded-md border border-blue-300 bg-background px-3 text-xs mt-1 font-bold"
                   >
-                    <option value="">-- Select Destination Cash Book --</option>
+                    <option value="">-- Select Destination Cashbook --</option>
                     {cashBooks
-                      .filter((b) => b.id !== selectedBook?.id)
+                      .filter((b) => b.id !== selectedBook?.id && String(b.status).toUpperCase() !== "ARCHIVED")
                       .map((b) => (
                         <option key={b.id} value={b.id}>
                           {b.name} ({b.city}) — Bal: Rs {Number(b.currentBalance || 0).toLocaleString()}
@@ -3054,147 +3846,219 @@ function CashBooksContent() {
                   </select>
                 </div>
               )}
-            </div>
 
-            {/* TRANSPORT LINKING SECTION */}
-            <div className="p-3.5 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700 space-y-3">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-200">
-                <Truck className="w-3.5 h-3.5 text-spd-blue" />
-                <span>Transport-Specific Linking (Fleet & Trips)</span>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                {/* Vehicle Selection */}
+              {/* Direct Expense Party/Vendor shown ONLY when no sub-ledger entity was selected */}
+              {txFormData.targetAccountType === "NONE" && (
                 <div>
-                  <Label className="text-[11px] font-bold">Vehicle / Truck #</Label>
-                  <HybridCombobox
-                    value={txFormData.vehicleNumber}
-                    onChange={(val) => {
-                      const veh = vehicles.find((v) => v.vehicleNumber === val);
-                      setTxFormData({
-                        ...txFormData,
-                        vehicleNumber: val,
-                        vehicleId: veh ? veh.id : txFormData.vehicleId,
-                      });
-                    }}
-                    options={vehicles.map((v) => ({
-                      value: v.vehicleNumber,
-                      label: v.vehicleNumber,
-                      sublabel: v.ownerName || "Vehicle",
-                    }))}
-                    className="mt-1"
-                  />
-                </div>
-
-                {/* Driver Selection */}
-                <div>
-                  <Label className="text-[11px] font-bold">Driver</Label>
-                  <HybridCombobox
-                    value={txFormData.driverName}
-                    onChange={(val) => {
-                      const d = drivers.find((drv) => drv.name === val);
-                      setTxFormData({
-                        ...txFormData,
-                        driverName: val,
-                        driverId: d ? d.id : txFormData.driverId,
-                        party: !txFormData.party ? val : txFormData.party,
-                      });
-                    }}
-                    options={drivers.map((d) => ({
-                      value: d.name,
-                      label: d.name,
-                      sublabel: d.phone || "Driver",
-                    }))}
-                    className="mt-1"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                {/* Challan Selection */}
-                <div>
-                  <Label className="text-[11px] font-bold">Link Challan # (Auto syncs expense)</Label>
-                  <select
-                    value={txFormData.challanId}
-                    onChange={(e) => {
-                      const ch = challans.find((c) => c.id === e.target.value);
-                      setTxFormData({
-                        ...txFormData,
-                        challanId: e.target.value,
-                        challanNumber: ch ? ch.challanNumber : "",
-                        route: ch ? `${ch.origin} → ${ch.destination}` : txFormData.route,
-                        vehicleNumber: ch && ch.truckNumber ? ch.truckNumber : txFormData.vehicleNumber,
-                        driverName: ch && ch.driverName ? ch.driverName : txFormData.driverName,
-                      });
-                    }}
-                    className="w-full h-8.5 rounded-md border border-input bg-background px-2.5 text-xs mt-1"
-                  >
-                    <option value="">-- Select Challan --</option>
-                    {challans.slice(0, 30).map((ch) => (
-                      <option key={ch.id} value={ch.id}>
-                        {ch.challanNumber} ({ch.truckNumber} • {ch.origin} → {ch.destination})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                {/* Route */}
-                <div>
-                  <Label className="text-[11px] font-bold">Route</Label>
+                  <Label className="text-[11px] font-bold">Payee / Shop / Vendor Name (Optional Direct Counter Payee)</Label>
                   <Input
-                    placeholder=""
-                    value={txFormData.route}
-                    onChange={(e) => setTxFormData({ ...txFormData, route: e.target.value })}
-                    className="h-8.5 text-xs mt-1"
+                    placeholder="e.g. Pump name, mechanic, utility bill"
+                    value={txFormData.party}
+                    onChange={(e) => setTxFormData({ ...txFormData, party: e.target.value })}
+                    className="h-9 text-xs mt-1 bg-background"
                   />
                 </div>
-              </div>
+              )}
             </div>
 
-            {/* Vendor / Recipient & Voucher # */}
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <Label className="text-xs font-bold">Party / Vendor Name</Label>
-                <HybridCombobox
-                  value={txFormData.party}
-                  onChange={(val) => setTxFormData({ ...txFormData, party: val })}
-                  options={[
-                    ...customers.map((c) => ({ value: c.companyName || c.name, label: c.companyName || c.name, sublabel: "Customer / Vendor" })),
-                    ...drivers.map((d) => ({ value: d.name, label: d.name, sublabel: "Driver" })),
-                  ]}
-                  className="mt-1"
-                />
-              </div>
+            {/* Section 4: Conditional Transport-Specific Linking */}
+            {(() => {
+              const isTransportRelevant =
+                ["DRIVER", "MARKET_VEHICLE", "BROKER", "COMPANY_VEHICLE_TRIP"].includes(txFormData.targetAccountType) ||
+                /diesel|fuel|driver|vehicle|truck|tyre|repair|maintenance|challan|bilty|trip|freight|labour|crane|lifter|delivery|toll|transporter|broker/i.test(
+                  txFormData.category || ""
+                ) ||
+                Boolean(txFormData.challanId || txFormData.vehicleNumber || txFormData.driverName || txFormData.biltyId) ||
+                showTransportOverride;
 
-              <div>
-                <Label className="text-xs font-bold">Voucher / Slip #</Label>
-                <Input
-                  placeholder=""
-                  value={txFormData.voucherNumber}
-                  onChange={(e) => setTxFormData({ ...txFormData, voucherNumber: e.target.value })}
-                  className="h-9 text-xs mt-1"
-                />
-              </div>
-            </div>
+              if (!isTransportRelevant) {
+                return txFormData.targetAccountType !== "CASH_BOOK_TRANSFER" ? (
+                  <div className="flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setShowTransportOverride(true)}
+                      className="text-[11px] font-bold text-spd-blue hover:underline flex items-center gap-1"
+                    >
+                      <Truck className="w-3.5 h-3.5" />
+                      + Link Vehicle / Challan / Bilty (Optional)
+                    </button>
+                  </div>
+                ) : null;
+              }
 
+              return (
+                <div className="p-3.5 bg-slate-50 dark:bg-slate-800/60 rounded-xl border border-slate-200 dark:border-slate-700 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-200">
+                      <Truck className="w-3.5 h-3.5 text-spd-blue" />
+                      <span>Transport &amp; Challan / Bilty Linking</span>
+                    </div>
+                    {showTransportOverride && (
+                      <button
+                        type="button"
+                        onClick={() => setShowTransportOverride(false)}
+                        className="text-[10px] text-muted-foreground hover:text-foreground"
+                      >
+                        Collapse
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <Label className="text-[11px] font-bold">Vehicle / Truck #</Label>
+                      <HybridCombobox
+                        value={txFormData.vehicleNumber}
+                        onChange={(val) => {
+                          const veh = vehicles.find((v) => v.vehicleNumber === val);
+                          setTxFormData({
+                            ...txFormData,
+                            vehicleNumber: val,
+                            vehicleId: veh ? veh.id : txFormData.vehicleId,
+                          });
+                        }}
+                        options={vehicles.map((v) => ({
+                          value: v.vehicleNumber,
+                          label: v.vehicleNumber,
+                          sublabel: v.ownerName || "Vehicle",
+                        }))}
+                        className="mt-1"
+                      />
+                    </div>
+
+                    <div>
+                      <Label className="text-[11px] font-bold">Driver</Label>
+                      <HybridCombobox
+                        value={txFormData.driverName}
+                        onChange={(val) => {
+                          const d = drivers.find((drv) => drv.name === val);
+                          setTxFormData({
+                            ...txFormData,
+                            driverName: val,
+                            driverId: d ? d.id : txFormData.driverId,
+                          });
+                        }}
+                        options={drivers.map((d) => ({
+                          value: d.name,
+                          label: d.name,
+                          sublabel: d.phone || "Driver",
+                        }))}
+                        className="mt-1"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {/* Challan Selection (clears stale Bilty & loads Challan Bilties) */}
+                    <div>
+                      <Label className="text-[11px] font-bold">Link Challan #</Label>
+                      <select
+                        value={txFormData.challanId}
+                        onChange={(e) => {
+                          const cid = e.target.value;
+                          const ch = challans.find((c) => c.id === cid);
+                          setTxFormData({
+                            ...txFormData,
+                            challanId: cid,
+                            challanNumber: ch ? ch.challanNumber : "",
+                            biltyId: "",
+                            biltyNumber: "",
+                            invoiceId: "",
+                            invoiceNumber: "",
+                            route: ch ? `${ch.origin} → ${ch.destination}` : "",
+                            vehicleNumber: ch && ch.truckNumber ? ch.truckNumber : txFormData.vehicleNumber,
+                            driverName: ch && ch.driverName ? ch.driverName : txFormData.driverName,
+                          });
+                          loadChallanBilties(cid);
+                        }}
+                        className="w-full h-9 rounded-md border border-input bg-background px-2.5 text-xs mt-1"
+                      >
+                        <option value="">-- Select Challan --</option>
+                        {challans.slice(0, 50).map((ch) => (
+                          <option key={ch.id} value={ch.id}>
+                            {ch.challanNumber} ({ch.truckNumber || "Truck"} • {ch.origin} → {ch.destination})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {/* Dependent Link Bilty # strictly belonging to selected Challan */}
+                    <div>
+                      <Label className="text-[11px] font-bold flex items-center justify-between">
+                        <span>Link Bilty # (From Selected Challan)</span>
+                        {challanBiltiesLoading && <span className="text-[10px] text-spd-blue">Loading...</span>}
+                      </Label>
+                      {!txFormData.challanId ? (
+                        <div className="h-9 mt-1 px-2.5 flex items-center rounded-md border border-dashed border-slate-300 text-[11px] text-muted-foreground bg-white/60 dark:bg-slate-900/40">
+                          Select a Challan first to pick its Bilty
+                        </div>
+                      ) : challanBiltiesError ? (
+                        <div className="mt-1 p-2 rounded border border-rose-200 bg-rose-50 text-[11px] text-rose-700">
+                          {challanBiltiesError}
+                        </div>
+                      ) : challanBilties.length === 0 && !challanBiltiesLoading ? (
+                        <div className="h-9 mt-1 px-2.5 flex items-center rounded-md border border-amber-200 bg-amber-50/70 text-[11px] text-amber-800">
+                          No Bilties linked to Challan #{txFormData.challanNumber}
+                        </div>
+                      ) : (
+                        <select
+                          value={txFormData.biltyId}
+                          onChange={(e) => {
+                            const bid = e.target.value;
+                            const blt = challanBilties.find((b) => b.id === bid);
+                            setTxFormData({
+                              ...txFormData,
+                              biltyId: bid,
+                              biltyNumber: blt?.biltyNumber || "",
+                              invoiceId: blt?.invoiceId || "",
+                              invoiceNumber: blt?.invoiceNumber || "",
+                            });
+                          }}
+                          className="w-full h-9 rounded-md border border-blue-300 bg-background px-2.5 text-xs mt-1 font-medium"
+                        >
+                          <option value="">-- Whole Challan Expense (Or Select Bilty) --</option>
+                          {challanBilties.map((b) => (
+                            <option key={b.id} value={b.id}>
+                              Bilty #{b.biltyNumber} • {b.origin}→{b.destination} {b.invoiceNumber ? `• Bill: ${b.invoiceNumber}` : ""}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <Label className="text-[11px] font-bold">Route</Label>
+                    <Input
+                      placeholder="e.g. Lahore → Karachi"
+                      value={txFormData.route}
+                      onChange={(e) => setTxFormData({ ...txFormData, route: e.target.value })}
+                      className="h-9 text-xs mt-1 bg-background"
+                    />
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Section 5: Spacious Description & Attachment */}
             <div>
               <Label className="text-xs font-bold">Description / Details</Label>
               <Input
-                placeholder=""
+                placeholder="Clear description of expense, quantity, liters, or work done"
                 value={txFormData.description}
                 onChange={(e) => setTxFormData({ ...txFormData, description: e.target.value })}
                 className="h-9 text-xs mt-1"
               />
             </div>
 
-            {/* Voucher Attachment */}
             <VoucherImageAttachment
               value={txFormData.attachment}
               onChange={(val) => setTxFormData({ ...txFormData, attachment: val })}
               label="Attach Voucher / Fuel Slip / Expense Receipt Proof (Optional)"
             />
 
-            <DialogFooter className="pt-2">
+            {/* Section 6: Save Actions */}
+            <DialogFooter className="pt-2 gap-2 flex-wrap">
               <Button
                 type="button"
                 variant="outline"
@@ -3209,7 +4073,16 @@ function CashBooksContent() {
                 className="bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold"
               >
                 {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />}
-                Confirm Cash OUT (- خرچہ)
+                Save
+              </Button>
+              <Button
+                type="button"
+                disabled={submitting}
+                onClick={() => submitCashOut(true)}
+                className="bg-slate-900 hover:bg-slate-800 dark:bg-spd-blue dark:hover:bg-blue-700 text-white rounded-xl text-xs font-bold"
+              >
+                {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />}
+                Save And Add More
               </Button>
             </DialogFooter>
           </form>
@@ -3450,17 +4323,28 @@ function CashBooksContent() {
       </Dialog>
 
       {/* ======================================================== */}
-      {/* MODAL 6: DELETE CASH BOOK */}
+      {/* MODAL 6: DELETE OR ARCHIVE CASHBOOK (WITH PASSWORD EYE ICON) */}
       {/* ======================================================== */}
-      <Dialog open={deleteBookOpen || archiveBookOpen} onOpenChange={(open) => { setDeleteBookOpen(open); setArchiveBookOpen(open); }}>
-        <DialogContent className="sm:max-w-[440px]">
+      <Dialog
+        open={deleteBookOpen || archiveBookOpen}
+        onOpenChange={(open) => {
+          setDeleteBookOpen(open);
+          setArchiveBookOpen(open);
+          if (!open) {
+            setDeleteBookHasTransactions(null);
+            setDeleteBookPasswordError("");
+            setShowDeleteBookPassword(false);
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-[460px]">
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2 text-rose-600">
               <Trash2 className="w-5 h-5" />
-              <span>Delete Cash Book</span>
+              <span>Delete / Archive Cashbook</span>
             </DialogTitle>
             <DialogDescription>
-              Are you sure you want to permanently delete &quot;{selectedBook?.name}&quot;?
+              Manage deletion or archival for &quot;{selectedBook?.name}&quot;.
             </DialogDescription>
           </DialogHeader>
 
@@ -3470,40 +4354,82 @@ function CashBooksContent() {
               <span>Financial Audit Safety Rule</span>
             </div>
             <p className="text-[11px] leading-relaxed">
-              If this Cash Book contains any recorded financial transactions, deletion will be blocked to maintain complete audit history. Only empty Cash Books can be deleted.
+              Only empty Cashbooks can be permanently deleted. If &quot;{selectedBook?.name}&quot; contains historical transactions, use <strong>Archive Cashbook</strong> to hide it from the active list while preserving all audit ledgers and reports.
             </p>
           </div>
 
+          {deleteBookHasTransactions !== null && (
+            <div className="p-3 bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 rounded-xl text-xs text-blue-900 dark:text-blue-200 space-y-2">
+              <p className="font-bold">
+                This Cashbook contains {deleteBookHasTransactions} recorded transaction(s).
+              </p>
+              <p className="text-[11px]">
+                Permanent deletion is blocked to protect accounting history. Click <strong>Archive Cashbook Instead</strong> below using the same verified Admin Password.
+              </p>
+            </div>
+          )}
+
           <div className="space-y-1.5 pt-1">
-            <Label className="text-xs font-bold text-rose-700">Enter Admin Password to Authorize Deletion *</Label>
-            <Input
-              type="password"
-              placeholder="Enter Admin Password"
-              value={deleteBookPassword}
-              onChange={(e) => {
-                setDeleteBookPassword(e.target.value);
-                setDeleteBookPasswordError("");
-              }}
-              className="h-9 text-xs border-rose-300 focus-visible:ring-rose-500"
-            />
+            <Label className="text-xs font-bold text-rose-700 dark:text-rose-400">
+              Enter Admin Password to Authorize *
+            </Label>
+            <div className="relative">
+              <Input
+                type={showDeleteBookPassword ? "text" : "password"}
+                placeholder="Enter Admin Password"
+                value={deleteBookPassword}
+                onChange={(e) => {
+                  setDeleteBookPassword(e.target.value);
+                  setDeleteBookPasswordError("");
+                }}
+                className="h-9 text-xs pr-10 border-rose-300 focus-visible:ring-rose-500"
+              />
+              <button
+                type="button"
+                onClick={() => setShowDeleteBookPassword((v) => !v)}
+                aria-label={showDeleteBookPassword ? "Hide password" : "Show password"}
+                title={showDeleteBookPassword ? "Hide password" : "Show password"}
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 rounded-md text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100 transition-colors"
+              >
+                {showDeleteBookPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
             {deleteBookPasswordError && (
               <p className="text-[11px] text-rose-600 font-bold">{deleteBookPasswordError}</p>
             )}
           </div>
 
-          <DialogFooter className="pt-2">
+          <DialogFooter className="pt-2 gap-2 flex-wrap">
             <Button
               type="button"
               variant="outline"
-              onClick={() => { setDeleteBookOpen(false); setArchiveBookOpen(false); }}
+              onClick={() => {
+                setDeleteBookOpen(false);
+                setArchiveBookOpen(false);
+                setDeleteBookHasTransactions(null);
+              }}
               className="rounded-xl text-xs"
             >
               Cancel
             </Button>
+
+            {((selectedBook?.transactionCount || 0) > 0 || deleteBookHasTransactions !== null) && (
+              <Button
+                type="button"
+                onClick={() => handleArchiveBook()}
+                disabled={archivingBook || !deleteBookPassword.trim()}
+                className="bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold gap-1.5"
+              >
+                {archivingBook && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <Archive className="w-3.5 h-3.5" />
+                Archive Cashbook Instead
+              </Button>
+            )}
+
             <Button
               type="button"
               onClick={handleDeleteBook}
-              disabled={deletingBook}
+              disabled={deletingBook || !deleteBookPassword.trim()}
               className="bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold"
             >
               {deletingBook && <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />}
@@ -3514,20 +4440,476 @@ function CashBooksContent() {
       </Dialog>
 
       {/* ======================================================== */}
-      {/* LIGHTBOX: VIEW VOUCHER / RECEIPT PROOF IMAGE */}
+      {/* MODAL 7: EYE / VIEW FULL CASHBOOK ENTRY DETAILS */}
+      {/* ======================================================== */}
+      <Dialog open={!!viewTx} onOpenChange={(open) => !open && setViewTx(null)}>
+        <DialogContent className="sm:max-w-[580px] max-h-[88vh] overflow-y-auto">
+          {viewTx && (
+            <div className="space-y-4">
+              <DialogHeader>
+                <DialogTitle className="flex items-center justify-between gap-2 pr-6">
+                  <div className="flex items-center gap-2">
+                    <Eye className="w-5 h-5 text-spd-blue" />
+                    <span>Cashbook Entry #{viewTx.voucherNumber || viewTx.id.slice(0, 8)}</span>
+                  </div>
+                  <Badge className={viewTx.credit > 0 ? "bg-emerald-600 text-white" : "bg-rose-600 text-white"}>
+                    {viewTx.credit > 0 ? "Cash IN (+ آمد)" : "Cash OUT (- خرچہ)"}
+                  </Badge>
+                </DialogTitle>
+                <DialogDescription>
+                  Saved ledger record in {selectedBook?.name}
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/50 border text-xs">
+                <div>
+                  <span className="text-[10px] text-muted-foreground uppercase block font-bold">Date</span>
+                  <span className="font-mono font-bold">
+                    {viewTx.date ? new Date(viewTx.date).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : "-"}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-muted-foreground uppercase block font-bold">Amount</span>
+                  <span className={cn("font-mono font-black text-sm", viewTx.credit > 0 ? "text-emerald-600" : "text-rose-600")}>
+                    {viewTx.credit > 0 ? `+Rs ${viewTx.credit.toLocaleString()}` : `-Rs ${viewTx.debit.toLocaleString()}`}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-muted-foreground uppercase block font-bold">Running Balance</span>
+                  <span className="font-mono font-black text-sm">
+                    Rs {Number(viewTx.runningBalance ?? viewTx.balance ?? 0).toLocaleString()}
+                  </span>
+                </div>
+                <div>
+                  <span className="text-[10px] text-muted-foreground uppercase block font-bold">SPD Voucher ID</span>
+                  <span className="font-mono font-bold">#{viewTx.voucherNumber || viewTx.id.slice(0, 8)}</span>
+                </div>
+                {viewTx.supplierBillNumber && (
+                  <div>
+                    <span className="text-[10px] text-muted-foreground uppercase block font-bold">Supplier Bill / Slip #</span>
+                    <span className="font-mono font-bold text-amber-700">{viewTx.supplierBillNumber}</span>
+                  </div>
+                )}
+                <div>
+                  <span className="text-[10px] text-muted-foreground uppercase block font-bold">Payment Mode</span>
+                  <span className="font-mono font-bold uppercase">{viewTx.paymentMethod || "CASH"}</span>
+                </div>
+                {viewTx.category && (
+                  <div>
+                    <span className="text-[10px] text-muted-foreground uppercase block font-bold">Category</span>
+                    <span className="font-semibold">{viewTx.category}</span>
+                  </div>
+                )}
+                {viewTx.expenseFolder && (
+                  <div>
+                    <span className="text-[10px] text-muted-foreground uppercase block font-bold">Expense Folder</span>
+                    <span className="font-semibold">{viewTx.expenseFolder}</span>
+                  </div>
+                )}
+                {(viewTx.party || viewTx.accountPerson) && (
+                  <div>
+                    <span className="text-[10px] text-muted-foreground uppercase block font-bold">Party / Vendor</span>
+                    <span className="font-bold">{viewTx.party || viewTx.accountPerson}</span>
+                  </div>
+                )}
+                {viewTx.targetAccountType && viewTx.targetAccountType !== "NONE" && (
+                  <div>
+                    <span className="text-[10px] text-muted-foreground uppercase block font-bold">Linked Sub-Ledger</span>
+                    <span className="font-semibold">{viewTx.targetAccountType} {viewTx.targetAccountName ? `(${viewTx.targetAccountName})` : ""}</span>
+                  </div>
+                )}
+                {viewTx.vehicleNumber && (
+                  <div>
+                    <span className="text-[10px] text-muted-foreground uppercase block font-bold">Vehicle / Truck #</span>
+                    <span className="font-mono font-bold">{viewTx.vehicleNumber}</span>
+                  </div>
+                )}
+                {viewTx.driverName && (
+                  <div>
+                    <span className="text-[10px] text-muted-foreground uppercase block font-bold">Driver</span>
+                    <span className="font-semibold">{viewTx.driverName}</span>
+                  </div>
+                )}
+                {viewTx.challanNumber && (
+                  <div>
+                    <span className="text-[10px] text-muted-foreground uppercase block font-bold">Challan #</span>
+                    <span className="font-mono font-bold">{viewTx.challanNumber}</span>
+                  </div>
+                )}
+                {viewTx.biltyNumber && (
+                  <div>
+                    <span className="text-[10px] text-muted-foreground uppercase block font-bold">Bilty #</span>
+                    <span className="font-mono font-bold">{viewTx.biltyNumber}</span>
+                  </div>
+                )}
+                {viewTx.invoiceNumber && (
+                  <div>
+                    <span className="text-[10px] text-muted-foreground uppercase block font-bold">Invoice / Bill #</span>
+                    <span className="font-mono font-bold">{viewTx.invoiceNumber}</span>
+                  </div>
+                )}
+                {viewTx.route && (
+                  <div className="col-span-2">
+                    <span className="text-[10px] text-muted-foreground uppercase block font-bold">Route</span>
+                    <span className="font-semibold">{viewTx.route}</span>
+                  </div>
+                )}
+              </div>
+
+              <div className="p-3 rounded-xl border text-xs space-y-1">
+                <span className="text-[10px] text-muted-foreground uppercase block font-bold">Description / Details</span>
+                <p className="font-semibold text-foreground">{viewTx.description || "—"}</p>
+                {viewTx.notes && (
+                  <p className="text-[11px] text-muted-foreground pt-1">Notes: {viewTx.notes}</p>
+                )}
+              </div>
+
+              {viewTx.attachment && (
+                <div className="flex items-center justify-between p-3 rounded-xl bg-amber-50/70 border border-amber-200 text-xs">
+                  <div className="flex items-center gap-2 font-bold text-amber-900">
+                    <Paperclip className="w-4 h-4 text-amber-600" />
+                    <span>Attached Voucher / Receipt Proof</span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setLightboxImage(viewTx.attachment!)}
+                      className="h-7 text-xs"
+                    >
+                      <Eye className="w-3.5 h-3.5 mr-1" /> Preview
+                    </Button>
+                    <a
+                      href={viewTx.attachment}
+                      download={`voucher-${viewTx.voucherNumber || viewTx.id}.jpg`}
+                      className="inline-flex items-center gap-1 h-7 px-2.5 rounded-md bg-spd-blue text-white text-xs font-bold hover:bg-blue-700"
+                    >
+                      <Download className="w-3.5 h-3.5" /> Download
+                    </a>
+                  </div>
+                </div>
+              )}
+
+              {Array.isArray(viewTx.auditTrail) && viewTx.auditTrail.length > 0 && (
+                <div className="p-3 rounded-xl border bg-purple-50/40 dark:bg-purple-950/20 border-purple-200 space-y-2 text-xs">
+                  <div className="flex items-center gap-1.5 font-bold text-purple-800 dark:text-purple-300">
+                    <History className="w-4 h-4" />
+                    <span>Edit Audit History ({viewTx.auditTrail.length})</span>
+                  </div>
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                    {viewTx.auditTrail.map((a, idx) => (
+                      <div key={idx} className="p-2 rounded bg-white/80 dark:bg-slate-900 border text-[11px]">
+                        <div className="flex items-center justify-between font-bold">
+                          <span>By: {a.editedBy}</span>
+                          <span className="font-mono text-[10px] text-muted-foreground">
+                            {new Date(a.editedAt).toLocaleString()}
+                          </span>
+                        </div>
+                        {a.editReason && <p className="text-muted-foreground">Reason: {a.editReason}</p>}
+                        <p className="font-mono text-[10px] text-slate-600 mt-0.5">
+                          Prev Amt: Rs {Number(a.previous?.amount || 0).toLocaleString()} → New Amt: Rs {Number(a.updated?.amount || 0).toLocaleString()}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <DialogFooter className="pt-2">
+                <Button type="button" variant="outline" size="sm" onClick={() => setViewTx(null)}>
+                  Close
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={() => {
+                    const target = viewTx;
+                    setViewTx(null);
+                    openEditTx(target);
+                  }}
+                  className="bg-amber-600 hover:bg-amber-700 text-white font-bold gap-1"
+                >
+                  <Pencil className="w-3.5 h-3.5" /> Edit Entry
+                </Button>
+              </DialogFooter>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* ======================================================== */}
+      {/* MODAL 8: PASSWORD-PROTECTED EDIT TRANSACTION */}
+      {/* ======================================================== */}
+      <Dialog open={!!editTx} onOpenChange={(open) => !open && setEditTx(null)}>
+        <DialogContent className="sm:max-w-[580px] max-h-[88vh] overflow-y-auto">
+          {editTx && (
+            <form onSubmit={handleSaveEditTx} className="space-y-4">
+              <DialogHeader>
+                <DialogTitle className="flex items-center gap-2 text-amber-700">
+                  <Pencil className="w-5 h-5" />
+                  <span>Edit Transaction #{editTx.voucherNumber || editTx.id.slice(0, 8)}</span>
+                </DialogTitle>
+                <DialogDescription>
+                  Password-authorized ledger edit. Original and updated values are permanently saved in the entry&apos;s audit trail.
+                </DialogDescription>
+              </DialogHeader>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <Label className="text-xs font-bold">Date *</Label>
+                  <Input
+                    type="date"
+                    required
+                    value={editTxForm.date}
+                    onChange={(e) => setEditTxForm({ ...editTxForm, date: e.target.value })}
+                    className="h-9 text-xs mt-1"
+                  />
+                </div>
+                <div>
+                  <Label className="text-xs font-bold">Amount (PKR) *</Label>
+                  <Input
+                    type="number"
+                    required
+                    min="1"
+                    step="any"
+                    value={editTxForm.amount}
+                    onChange={(e) => setEditTxForm({ ...editTxForm, amount: e.target.value })}
+                    className="h-9 text-sm font-mono font-bold mt-1"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <Label className="text-xs font-bold">Category</Label>
+                  <HybridCombobox
+                    value={editTxForm.category}
+                    onChange={(val) => setEditTxForm({ ...editTxForm, category: val })}
+                    options={(editTx.credit > 0 ? allCashInCategories : allCashOutCategories).map((c) => ({
+                      value: c,
+                      label: c,
+                    }))}
+                    className="mt-1"
+                  />
+                </div>
+                <div>
+                  <Label className="text-xs font-bold">Payment Mode</Label>
+                  <select
+                    value={editTxForm.paymentMethod}
+                    onChange={(e) => setEditTxForm({ ...editTxForm, paymentMethod: e.target.value })}
+                    className="w-full h-9 rounded-md border border-input bg-background px-3 text-xs mt-1"
+                  >
+                    {allPaymentModes.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <Label className="text-xs font-bold">Supplier Bill / Slip #</Label>
+                  <Input
+                    value={editTxForm.supplierBillNumber}
+                    onChange={(e) => setEditTxForm({ ...editTxForm, supplierBillNumber: e.target.value })}
+                    className="h-9 text-xs mt-1 font-mono"
+                  />
+                </div>
+                <div>
+                  <Label className="text-xs font-bold">Party / Vendor</Label>
+                  <Input
+                    value={editTxForm.party}
+                    onChange={(e) => setEditTxForm({ ...editTxForm, party: e.target.value })}
+                    className="h-9 text-xs mt-1"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <Label className="text-xs font-bold">Description *</Label>
+                <Input
+                  required
+                  value={editTxForm.description}
+                  onChange={(e) => setEditTxForm({ ...editTxForm, description: e.target.value })}
+                  className="h-9 text-xs mt-1"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                <div>
+                  <Label className="text-[11px] font-bold">Vehicle #</Label>
+                  <Input
+                    value={editTxForm.vehicleNumber}
+                    onChange={(e) => setEditTxForm({ ...editTxForm, vehicleNumber: e.target.value })}
+                    className="h-8 text-xs mt-1"
+                  />
+                </div>
+                <div>
+                  <Label className="text-[11px] font-bold">Driver</Label>
+                  <Input
+                    value={editTxForm.driverName}
+                    onChange={(e) => setEditTxForm({ ...editTxForm, driverName: e.target.value })}
+                    className="h-8 text-xs mt-1"
+                  />
+                </div>
+                <div>
+                  <Label className="text-[11px] font-bold">Challan #</Label>
+                  <Input
+                    value={editTxForm.challanNumber}
+                    onChange={(e) => setEditTxForm({ ...editTxForm, challanNumber: e.target.value })}
+                    className="h-8 text-xs mt-1"
+                  />
+                </div>
+                <div>
+                  <Label className="text-[11px] font-bold">Bilty #</Label>
+                  <Input
+                    value={editTxForm.biltyNumber}
+                    onChange={(e) => setEditTxForm({ ...editTxForm, biltyNumber: e.target.value })}
+                    className="h-8 text-xs mt-1"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-900">
+                <div>
+                  <Label className="text-xs font-bold">Reason for Edit</Label>
+                  <Input
+                    placeholder="e.g. Corrected slip amount"
+                    value={editTxForm.editReason}
+                    onChange={(e) => setEditTxForm({ ...editTxForm, editReason: e.target.value })}
+                    className="h-9 text-xs mt-1 bg-background"
+                  />
+                </div>
+                <div>
+                  <Label className="text-xs font-bold text-rose-700 dark:text-rose-400">Admin Password *</Label>
+                  <div className="relative mt-1">
+                    <Input
+                      required
+                      type={showEditPassword ? "text" : "password"}
+                      placeholder="Authorize edit"
+                      value={editTxForm.adminPassword}
+                      onChange={(e) => {
+                        setEditTxForm({ ...editTxForm, adminPassword: e.target.value });
+                        setEditTxError("");
+                      }}
+                      className="h-9 text-xs pr-10 bg-background border-rose-300"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowEditPassword((v) => !v)}
+                      aria-label={showEditPassword ? "Hide password" : "Show password"}
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1 rounded text-slate-500 hover:text-slate-800"
+                    >
+                      {showEditPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {editTxError && (
+                <p className="text-xs font-bold text-rose-600">{editTxError}</p>
+              )}
+
+              <DialogFooter className="pt-2">
+                <Button type="button" variant="outline" onClick={() => setEditTx(null)} className="rounded-xl text-xs">
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={savingEditTx}
+                  className="bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold"
+                >
+                  {savingEditTx && <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />}
+                  Save Authorized Edit
+                </Button>
+              </DialogFooter>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* ======================================================== */}
+      {/* MODAL 9: ADD CUSTOM CATEGORY OR PAYMENT MODE */}
+      {/* ======================================================== */}
+      <Dialog
+        open={addOptionModal.open}
+        onOpenChange={(open) => setAddOptionModal((prev) => ({ ...prev, open }))}
+      >
+        <DialogContent className="sm:max-w-[400px]">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-spd-blue text-base font-black">
+              <Plus className="w-4 h-4" />
+              <span>
+                {addOptionModal.optionType === "paymentMode"
+                  ? "Add Custom Payment Mode"
+                  : addOptionModal.optionType === "cashInCategory"
+                  ? "Add Cash IN Category"
+                  : "Add Cash OUT Category"}
+              </span>
+            </DialogTitle>
+            <DialogDescription className="text-xs">
+              Saved permanently for all future Cashbook entries across devices.
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleAddCustomOption} className="space-y-4">
+            <div>
+              <Label className="text-xs font-bold">
+                {addOptionModal.optionType === "paymentMode" ? "Payment Mode Name *" : "Category Name *"}
+              </Label>
+              <Input
+                required
+                autoFocus
+                placeholder={
+                  addOptionModal.optionType === "paymentMode"
+                    ? "e.g. MEEZAN BANK / PETROL CARD"
+                    : "e.g. Generator Diesel / Weighbridge Slip"
+                }
+                value={addOptionModal.value}
+                onChange={(e) => setAddOptionModal((prev) => ({ ...prev, value: e.target.value }))}
+                className="h-9 text-xs mt-1"
+              />
+            </div>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setAddOptionModal((prev) => ({ ...prev, open: false }))}
+                className="rounded-xl text-xs"
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                disabled={addOptionModal.saving || !addOptionModal.value.trim()}
+                className="bg-spd-blue hover:bg-blue-700 text-white rounded-xl text-xs font-bold"
+              >
+                {addOptionModal.saving && <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />}
+                Save Option
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* ======================================================== */}
+      {/* LIGHTBOX: VIEW VOUCHER / RECEIPT PROOF IMAGE (NO OVERLAP) */}
       {/* ======================================================== */}
       {lightboxImage && (
         <Dialog open={!!lightboxImage} onOpenChange={() => setLightboxImage(null)}>
           <DialogContent className="max-w-3xl p-4 bg-slate-950 border-slate-800 text-white">
-            <DialogHeader>
-              <DialogTitle className="text-sm font-bold text-slate-200 flex items-center justify-between">
+            <DialogHeader className="pr-10">
+              <DialogTitle className="text-sm font-bold text-slate-200 flex items-center justify-between gap-3">
                 <span>Voucher / Receipt Proof</span>
                 <a
                   href={lightboxImage}
                   download="voucher-proof.jpg"
-                  className="text-xs text-spd-blue hover:underline flex items-center gap-1"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-spd-blue hover:bg-blue-600 text-white text-xs font-bold transition-colors shrink-0"
                 >
-                  <Download className="w-3.5 h-3.5" /> Download
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Download</span>
                 </a>
               </DialogTitle>
             </DialogHeader>

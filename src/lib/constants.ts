@@ -204,7 +204,7 @@ export const ADMIN_NAV_SECTIONS: NavSection[] = [
   {
     title: 'ACCOUNTING & CASH',
     items: [
-      { title: 'Cash Books & Day Ledgers', href: '/admin/cash-books', icon: 'Wallet' },
+      { title: 'Cashbooks', href: '/admin/cash-books', icon: 'Wallet' },
       { title: 'Invoices & Billing', href: '/admin/invoices', icon: 'Receipt' },
       { title: 'Receivables', href: '/admin/receivables', icon: 'ArrowDownLeft' },
       { title: 'Payables', href: '/admin/payables', icon: 'ArrowUpRight' },

@@ -282,7 +282,8 @@
     }
 
     /* 2. Container strict constraint - Never overflow A4 */
-    .printable-document, [data-print-target="true"], .print-page-target,
+    [data-print-target="true"], .print-page-target,
+    .printable-document:not([data-print-target="false"]),
     #customer-monthly-bill-printable,
     #printable-statement,
     #printable-bilty,
@@ -291,8 +292,6 @@
     #challan-printable-content,
     .challan-print-single[data-active="true"],
     .challan-single-manifest,
-    #cash-book-printable,
-    #party-statement-printable,
     #payables-printable,
     #receivables-printable,
     #gate-pass-print-area,
@@ -308,12 +307,16 @@
       background: #ffffff !important;
       color: #000000 !important;
       box-sizing: border-box !important;
-      overflow: hidden !important; /* Prevents edge spilling */
+      overflow: visible !important;
       box-shadow: none !important;
       border: none !important;
       visibility: visible !important;
       page-break-after: avoid !important;
       page-break-before: avoid !important;
+    }
+
+    [data-print-target="false"] {
+      display: none !important;
     }
 
     /* 3. Tables auto-fit with sharp solid black borders */

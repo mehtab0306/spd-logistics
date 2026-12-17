@@ -51,7 +51,7 @@ export const ALL_PERMISSION_DEFINITIONS: PermissionDefinition[] = [
   { key: 'drivers', label: 'Drivers & Driver Ledgers', group: 'Dispatch & Fleet', description: 'Manage driver profiles, documents & salary/advance ledgers' },
   { key: 'customers', label: 'Customers & Relationships', group: 'Operations', description: 'Manage registered parties and customer terms' },
   { key: 'brokers', label: 'Commission Brokers', group: 'Dispatch & Fleet', description: 'Manage transport brokers and payables' },
-  { key: 'cash_books', label: 'Cash Books & Transfers', group: 'Accounting & Tax', description: 'Record Cash IN/OUT, transfers & expense folders' },
+  { key: 'cash_books', label: 'Cashbooks & Transfers', group: 'Accounting & Tax', description: 'Record Cash IN/OUT, transfers & expense folders' },
   { key: 'accounts_ledger', label: 'Accounts Ledger', group: 'Accounting & Tax', description: 'View customer statements, balances & ledger entries' },
   { key: 'receivables_payables', label: 'Receivables, Payables & Payments', group: 'Accounting & Tax', description: 'Manage party collections and vendor/broker payables' },
   { key: 'reports', label: 'Financial & Trip P&L Reports', group: 'Accounting & Tax', description: 'Access executive reports and Challan Trip P&L' },

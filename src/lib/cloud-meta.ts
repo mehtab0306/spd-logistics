@@ -25,6 +25,8 @@ export const SETTING_KEYS = {
   IDEMPOTENCY_KEYS: 'processed_idempotency_keys_v1',
   USERS_METADATA: 'users_metadata',
   CUSTOM_CASH_BOOKS: 'custom_cash_books',
+  CASHBOOK_CUSTOM_OPTIONS: 'cashbook_custom_options_v1',
+  CASHBOOK_DELETED_IDS: 'cashbook_deleted_ids_v1',
 } as const;
 
 export async function readCloudSetting<T>(key: string, defaultValue: T): Promise<T> {
