@@ -1221,14 +1221,9 @@ function CashBooksContent() {
     }
   };
 
-  // Archive Cashbook (Authorized)
-  const handleArchiveBook = async (overridePassword?: string) => {
-    if (!selectedBook) return;
-    const pwd = (overridePassword ?? deleteBookPassword).trim();
-    if (!pwd) {
-      setDeleteBookPasswordError("Admin password is required to archive this Cashbook.");
-      return;
-    }
+  // Archive Cashbook (Authorized, non-destructive — preserves 100% transaction & report history)
+  const handleArchiveBook = async () => {
+    if (!selectedBook || archivingBook) return;
     try {
       setArchivingBook(true);
       setDeleteBookPasswordError("");
@@ -1238,22 +1233,22 @@ function CashBooksContent() {
         body: JSON.stringify({
           action: "ARCHIVE_BOOK",
           cashBookId: selectedBook.id,
-          adminPassword: pwd,
         }),
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
-        setDeleteBookPasswordError(data.error || "Authorization failed");
-        throw new Error(data.error || "Failed to archive book");
+        setDeleteBookPasswordError(data.error || "Failed to archive Cashbook");
+        throw new Error(data.error || "Failed to archive Cashbook");
       }
 
       setArchiveBookOpen(false);
       setDeleteBookOpen(false);
       setDeleteBookPassword("");
+      setShowDeleteBookPassword(false);
       setDeleteBookHasTransactions(null);
       setSelectedBook(null);
-      toast.success(data.message || `"${selectedBook.name}" archived.`);
-      setFeedback({ type: "success", message: data.message || `"${selectedBook.name}" archived.` });
+      toast.success(data.message || `"${selectedBook.name}" archived safely.`);
+      setFeedback({ type: "success", message: data.message || `"${selectedBook.name}" archived safely.` });
       await fetchCashBooks();
     } catch (err: any) {
       toast.error(err.message || "Archive failed");
@@ -1336,30 +1331,36 @@ function CashBooksContent() {
     }
   };
 
-  // Permanent Delete Cashbook (server-side password validation + tombstone, blocks if non-empty -> prompts Archive)
+  // Permanent Delete Cashbook (strictly empty Cashbooks + dedicated server deletion password)
   const handleDeleteBook = async () => {
-    if (!selectedBook) return;
+    if (!selectedBook || deletingBook) return;
+    if ((selectedBook.transactionCount || 0) > 0 || (deleteBookHasTransactions ?? 0) > 0) {
+      setDeleteBookPasswordError(
+        "Cashbooks containing historical transactions cannot be permanently deleted. Use Archive Cashbook instead."
+      );
+      return;
+    }
     if (!deleteBookPassword.trim()) {
-      setDeleteBookPasswordError("Admin password is required to delete or archive a Cashbook.");
+      setDeleteBookPasswordError("Deletion authorization password is required.");
       return;
     }
 
     try {
       setDeletingBook(true);
       setDeleteBookPasswordError("");
-      setDeleteBookHasTransactions(null);
       const res = await fetch(`/api/admin/cash-books?cashBookId=${encodeURIComponent(selectedBook.id)}`, {
         method: "DELETE",
         headers: {
-          "x-admin-password": deleteBookPassword.trim(),
+          "x-safe-delete-password": deleteBookPassword.trim(),
         },
       });
       const data = await res.json();
       if (res.status === 409 && data.hasTransactions) {
-        setDeleteBookHasTransactions(Number(data.transactionCount || 0));
+        setDeleteBookHasTransactions(Number(data.transactionCount || 1));
         setDeleteBookPasswordError(
-          data.error || "This Cashbook has historical transactions and cannot be permanently deleted. You can Archive it instead."
+          data.error || "This Cashbook has historical transactions and cannot be permanently deleted. Archive it instead."
         );
+        await fetchCashBooks();
         return;
       }
       if (!res.ok || !data.success) {
@@ -2045,19 +2046,37 @@ function CashBooksContent() {
                 Rename
               </Button>
 
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() => {
-                  setDeleteBookHasTransactions(null);
-                  setDeleteBookPasswordError("");
-                  setDeleteBookOpen(true);
-                }}
-                className="text-xs text-rose-600 hover:bg-rose-50 h-9 font-bold"
-              >
-                <Trash2 className="w-3.5 h-3.5 mr-1" />
-                Delete / Archive
-              </Button>
+              {String(selectedBook.status).toUpperCase() !== "ARCHIVED" && (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    setDeleteBookHasTransactions(null);
+                    setDeleteBookPassword("");
+                    setDeleteBookPasswordError("");
+                    setShowDeleteBookPassword(false);
+                    setDeleteBookOpen(true);
+                  }}
+                  className={cn(
+                    "text-xs h-9 font-bold",
+                    (selectedBook.transactionCount || 0) > 0
+                      ? "text-amber-700 hover:bg-amber-50 dark:text-amber-400"
+                      : "text-rose-600 hover:bg-rose-50 dark:text-rose-400"
+                  )}
+                >
+                  {(selectedBook.transactionCount || 0) > 0 ? (
+                    <>
+                      <Archive className="w-3.5 h-3.5 mr-1" />
+                      Archive
+                    </>
+                  ) : (
+                    <>
+                      <Trash2 className="w-3.5 h-3.5 mr-1" />
+                      Delete Book
+                    </>
+                  )}
+                </Button>
+              )}
             </div>
           </div>
 
@@ -4323,119 +4342,180 @@ function CashBooksContent() {
       </Dialog>
 
       {/* ======================================================== */}
-      {/* MODAL 6: DELETE OR ARCHIVE CASHBOOK (WITH PASSWORD EYE ICON) */}
+      {/* MODAL 6: SAFE ARCHIVE (NON-EMPTY) OR DELETE (EMPTY ONLY) */}
       {/* ======================================================== */}
       <Dialog
         open={deleteBookOpen || archiveBookOpen}
         onOpenChange={(open) => {
+          if (archivingBook || deletingBook) return;
           setDeleteBookOpen(open);
           setArchiveBookOpen(open);
           if (!open) {
             setDeleteBookHasTransactions(null);
+            setDeleteBookPassword("");
             setDeleteBookPasswordError("");
             setShowDeleteBookPassword(false);
           }
         }}
       >
-        <DialogContent className="sm:max-w-[460px]">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-rose-600">
-              <Trash2 className="w-5 h-5" />
-              <span>Delete / Archive Cashbook</span>
-            </DialogTitle>
-            <DialogDescription>
-              Manage deletion or archival for &quot;{selectedBook?.name}&quot;.
-            </DialogDescription>
-          </DialogHeader>
+        <DialogContent className="sm:max-w-[460px] max-h-[90vh] overflow-y-auto">
+          {(() => {
+            const bookTxCount = Math.max(
+              Number(selectedBook?.transactionCount || 0),
+              deleteBookHasTransactions ?? 0
+            );
+            const hasTransactions = bookTxCount > 0;
 
-          <div className="p-3 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-xl text-xs text-amber-800 dark:text-amber-300">
-            <div className="flex items-center gap-2 font-bold mb-1">
-              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-              <span>Financial Audit Safety Rule</span>
-            </div>
-            <p className="text-[11px] leading-relaxed">
-              Only empty Cashbooks can be permanently deleted. If &quot;{selectedBook?.name}&quot; contains historical transactions, use <strong>Archive Cashbook</strong> to hide it from the active list while preserving all audit ledgers and reports.
-            </p>
-          </div>
+            return (
+              <>
+                <DialogHeader>
+                  <DialogTitle
+                    className={cn(
+                      "flex items-center gap-2",
+                      hasTransactions ? "text-amber-700 dark:text-amber-400" : "text-rose-600"
+                    )}
+                  >
+                    {hasTransactions ? (
+                      <>
+                        <Archive className="w-5 h-5 shrink-0" />
+                        <span>Archive Cashbook</span>
+                      </>
+                    ) : (
+                      <>
+                        <Trash2 className="w-5 h-5 shrink-0" />
+                        <span>Permanently Delete Cashbook</span>
+                      </>
+                    )}
+                  </DialogTitle>
+                  <DialogDescription>
+                    {hasTransactions
+                      ? `Permanent deletion is blocked for "${selectedBook?.name}" because it contains recorded financial history.`
+                      : `Review details before permanently deleting empty Cashbook "${selectedBook?.name}".`}
+                  </DialogDescription>
+                </DialogHeader>
 
-          {deleteBookHasTransactions !== null && (
-            <div className="p-3 bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 rounded-xl text-xs text-blue-900 dark:text-blue-200 space-y-2">
-              <p className="font-bold">
-                This Cashbook contains {deleteBookHasTransactions} recorded transaction(s).
-              </p>
-              <p className="text-[11px]">
-                Permanent deletion is blocked to protect accounting history. Click <strong>Archive Cashbook Instead</strong> below using the same verified Admin Password.
-              </p>
-            </div>
-          )}
+                {/* Cashbook Identity & Genuine Transaction Count Summary */}
+                <div className="flex items-center justify-between gap-2 p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs">
+                  <div className="min-w-0">
+                    <p className="font-black text-foreground truncate">{selectedBook?.name}</p>
+                    <p className="text-[11px] text-muted-foreground">{selectedBook?.city || "Station Register"}</p>
+                  </div>
+                  <Badge
+                    variant="outline"
+                    className={cn(
+                      "font-mono font-bold shrink-0",
+                      hasTransactions
+                        ? "bg-amber-50 text-amber-800 border-amber-300 dark:bg-amber-950/40 dark:text-amber-300"
+                        : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                    )}
+                  >
+                    {bookTxCount} {bookTxCount === 1 ? "Transaction" : "Transactions"}
+                  </Badge>
+                </div>
 
-          <div className="space-y-1.5 pt-1">
-            <Label className="text-xs font-bold text-rose-700 dark:text-rose-400">
-              Enter Admin Password to Authorize *
-            </Label>
-            <div className="relative">
-              <Input
-                type={showDeleteBookPassword ? "text" : "password"}
-                placeholder="Enter Admin Password"
-                value={deleteBookPassword}
-                onChange={(e) => {
-                  setDeleteBookPassword(e.target.value);
-                  setDeleteBookPasswordError("");
-                }}
-                className="h-9 text-xs pr-10 border-rose-300 focus-visible:ring-rose-500"
-              />
-              <button
-                type="button"
-                onClick={() => setShowDeleteBookPassword((v) => !v)}
-                aria-label={showDeleteBookPassword ? "Hide password" : "Show password"}
-                title={showDeleteBookPassword ? "Hide password" : "Show password"}
-                className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 rounded-md text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100 transition-colors"
-              >
-                {showDeleteBookPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-              </button>
-            </div>
-            {deleteBookPasswordError && (
-              <p className="text-[11px] text-rose-600 font-bold">{deleteBookPasswordError}</p>
-            )}
-          </div>
+                {hasTransactions ? (
+                  <div className="p-3.5 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 rounded-xl text-xs text-amber-900 dark:text-amber-200 space-y-2">
+                    <div className="flex items-center gap-2 font-bold">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                      <span>Permanent Deletion Blocked — Historical Audit Protection</span>
+                    </div>
+                    <p className="text-[11px] leading-relaxed">
+                      <strong>&quot;{selectedBook?.name}&quot;</strong> has <strong>{bookTxCount}</strong> recorded financial{" "}
+                      {bookTxCount === 1 ? "transaction" : "transactions"}. Permanently deleting it is impossible so audit records stay intact.
+                    </p>
+                    <p className="text-[11px] leading-relaxed">
+                      <strong>Archive Cashbook</strong> removes it from the active Cashbooks list while preserving its opening balance, Cash IN, Cash OUT, transfers, vouchers, linked parties, and financial reports. You can restore it anytime from Archived Cashbooks.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="p-3 bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-xl text-xs text-rose-900 dark:text-rose-200 space-y-1">
+                      <div className="flex items-center gap-2 font-bold">
+                        <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0" />
+                        <span>Empty Cashbook — Permanent Removal</span>
+                      </div>
+                      <p className="text-[11px] leading-relaxed">
+                        This Cashbook currently has 0 transactions and can be permanently removed. The server will recheck for transactions and linked records immediately before deletion.
+                      </p>
+                    </div>
 
-          <DialogFooter className="pt-2 gap-2 flex-wrap">
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => {
-                setDeleteBookOpen(false);
-                setArchiveBookOpen(false);
-                setDeleteBookHasTransactions(null);
-              }}
-              className="rounded-xl text-xs"
-            >
-              Cancel
-            </Button>
+                    <div className="space-y-1.5 pt-1">
+                      <Label className="text-xs font-bold text-rose-700 dark:text-rose-400">
+                        Enter Deletion Authorization Password *
+                      </Label>
+                      <div className="relative">
+                        <Input
+                          type={showDeleteBookPassword ? "text" : "password"}
+                          autoComplete="new-password"
+                          placeholder="Enter Deletion Password"
+                          value={deleteBookPassword}
+                          onChange={(e) => {
+                            setDeleteBookPassword(e.target.value);
+                            setDeleteBookPasswordError("");
+                          }}
+                          className="h-9 text-xs pr-10 border-rose-300 focus-visible:ring-rose-500"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowDeleteBookPassword((v) => !v)}
+                          aria-label={showDeleteBookPassword ? "Hide password" : "Show password"}
+                          title={showDeleteBookPassword ? "Hide password" : "Show password"}
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 p-1.5 rounded-md text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100 transition-colors"
+                        >
+                          {showDeleteBookPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                )}
 
-            {((selectedBook?.transactionCount || 0) > 0 || deleteBookHasTransactions !== null) && (
-              <Button
-                type="button"
-                onClick={() => handleArchiveBook()}
-                disabled={archivingBook || !deleteBookPassword.trim()}
-                className="bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold gap-1.5"
-              >
-                {archivingBook && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                <Archive className="w-3.5 h-3.5" />
-                Archive Cashbook Instead
-              </Button>
-            )}
+                {deleteBookPasswordError && (
+                  <p className="text-[11px] text-rose-600 font-bold">{deleteBookPasswordError}</p>
+                )}
 
-            <Button
-              type="button"
-              onClick={handleDeleteBook}
-              disabled={deletingBook || !deleteBookPassword.trim()}
-              className="bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold"
-            >
-              {deletingBook && <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />}
-              Confirm Delete Book
-            </Button>
-          </DialogFooter>
+                <DialogFooter className="pt-2 gap-2 flex-wrap">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={archivingBook || deletingBook}
+                    onClick={() => {
+                      setDeleteBookOpen(false);
+                      setArchiveBookOpen(false);
+                      setDeleteBookHasTransactions(null);
+                      setDeleteBookPassword("");
+                      setDeleteBookPasswordError("");
+                    }}
+                    className="rounded-xl text-xs"
+                  >
+                    Cancel
+                  </Button>
+
+                  {hasTransactions ? (
+                    <Button
+                      type="button"
+                      onClick={handleArchiveBook}
+                      disabled={archivingBook}
+                      className="bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold gap-1.5"
+                    >
+                      {archivingBook && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <Archive className="w-3.5 h-3.5" />
+                      Archive Cashbook
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      onClick={handleDeleteBook}
+                      disabled={deletingBook || !deleteBookPassword.trim()}
+                      className="bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold"
+                    >
+                      {deletingBook && <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />}
+                      Confirm Delete Book
+                    </Button>
+                  )}
+                </DialogFooter>
+              </>
+            );
+          })()}
         </DialogContent>
       </Dialog>
 

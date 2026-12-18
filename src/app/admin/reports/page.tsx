@@ -340,7 +340,14 @@ export default function ReportsPage() {
                   {(reportData?.cashBooks || []).map((cb: any) => (
                     <div key={cb.id} className="p-4 rounded-xl border bg-slate-50/50 dark:bg-slate-800/40 flex items-center justify-between">
                       <div>
-                        <p className="text-xs font-bold">{cb.name}</p>
+                        <div className="flex items-center gap-1.5">
+                          <p className="text-xs font-bold">{cb.name}</p>
+                          {String(cb.status || '').toUpperCase() === 'ARCHIVED' && (
+                            <span className="px-1.5 py-0.5 text-[9px] font-bold uppercase rounded bg-amber-100 text-amber-800 border border-amber-300">
+                              Archived
+                            </span>
+                          )}
+                        </div>
                         <p className="text-[11px] text-slate-500">{cb.city}</p>
                       </div>
                       <p className="text-base font-black font-mono">{formatCurrency(cb.balance || 0)}</p>

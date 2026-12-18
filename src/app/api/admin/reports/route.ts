@@ -175,18 +175,36 @@ export async function GET(request: Request) {
       });
     }
 
-    // Cash Book balances & Operating Expense Folders (EXCLUDING internal transfers!)
-    const allBooks = [...INITIAL_CASH_BOOKS, ...(Array.isArray(customCashBooks) ? customCashBooks : [])].filter(
-      (b) => b.status !== 'DELETED'
-    );
+    const deletedCashbookIds = await readCloudSetting<string[]>(SETTING_KEYS.CASHBOOK_DELETED_IDS, []);
+    const deletedCbSet = new Set((Array.isArray(deletedCashbookIds) ? deletedCashbookIds : []).map((id) => String(id).trim()));
+
+    // Cash Book balances & Operating Expense Folders (EXCLUDING internal transfers, PRESERVING archived history!)
+    const bookMap = new Map<string, any>();
+    for (const def of INITIAL_CASH_BOOKS) {
+      if (def?.id && !deletedCbSet.has(String(def.id).trim())) {
+        bookMap.set(String(def.id).trim(), { ...def });
+      }
+    }
+    for (const cb of Array.isArray(customCashBooks) ? customCashBooks : []) {
+      if (!cb?.id) continue;
+      const cid = String(cb.id).trim();
+      if (deletedCbSet.has(cid) || String(cb.status || '').toUpperCase() === 'DELETED') {
+        bookMap.delete(cid);
+        continue;
+      }
+      bookMap.set(cid, { ...(bookMap.get(cid) || {}), ...cb });
+    }
+    const allBooks = Array.from(bookMap.values());
+    const validTxs = (Array.isArray(cashTxs) ? cashTxs : []).filter((t) => t && !t.isDeleted);
     const cashBookSummaries = allBooks.map((b) => {
-      const bookTxs = (Array.isArray(cashTxs) ? cashTxs : []).filter((t) => String(t.cashBookId) === String(b.id));
+      const bookTxs = validTxs.filter((t) => String(t.cashBookId) === String(b.id));
       const cr = bookTxs.reduce((acc, t) => acc + (Number(t.credit) || 0), 0);
       const dr = bookTxs.reduce((acc, t) => acc + (Number(t.debit) || 0), 0);
       return {
         id: b.id,
         name: b.name,
         city: b.city || 'Lahore',
+        status: b.status || 'ACTIVE',
         openingBalance: Number(b.openingBalance) || 0,
         totalCredits: cr,
         totalDebits: dr,
@@ -200,7 +218,7 @@ export async function GET(request: Request) {
     let internalTransfersCount = 0;
     let nonInternalCashInTotal = 0;
 
-    for (const tx of Array.isArray(cashTxs) ? cashTxs : []) {
+    for (const tx of validTxs) {
       const isTransfer = Boolean(tx.isInternalTransfer || tx.targetAccountType === 'CASH_BOOK_TRANSFER');
       const debit = Number(tx.debit) || 0;
       const credit = Number(tx.credit) || 0;

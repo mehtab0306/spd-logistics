@@ -28,8 +28,15 @@ import {
   normalizeTxCreditDebit,
   normalizeTxDateKey,
 } from '@/lib/cashbook-math';
+import {
+  inspectCashbookDependencies,
+  evaluateCashbookPermanentDelete,
+} from '@/lib/safe-delete-auth';
 
 export const dynamic = 'force-dynamic';
+
+// In-process concurrency guard preventing simultaneous transaction creation & permanent deletion
+const activeCashbookLocks = new Set<string>();
 
 const DEFAULT_CASH_BOOKS = INITIAL_CASH_BOOKS;
 
@@ -686,22 +693,28 @@ export async function POST(request: Request) {
       return jsonNoStore({ success: true, message: 'Cashbook created successfully', data: bookToSave });
     }
 
-    // 2. ARCHIVE NON-EMPTY CASHBOOK (WITH PASSWORD VERIFICATION)
+    // 2. ARCHIVE CASHBOOK (AUTHORIZED SESSION — PRESERVES 100% HISTORY & REPORTS)
     if (action === 'ARCHIVE_BOOK') {
-      const targetId = body.cashBookId || body.id;
-      const adminPassword = body.adminPassword || '';
+      const targetId = String(body.cashBookId || body.id || '').trim();
       if (!targetId) {
         return jsonNoStore({ success: false, error: 'Cashbook ID is required' }, 400);
       }
-      const passwordOk = await verifyAuthorizedAdminPassword(auth.user.email, adminPassword);
-      if (!passwordOk) {
-        return jsonNoStore({ success: false, error: 'Incorrect Admin Password. Archival unauthorized.' }, 403);
-      }
 
-      const { bookMap, cloudBooks } = await getMergedBooksAndTxs();
+      const { bookMap, cloudBooks, deletedIdSet } = await getMergedBooksAndTxs();
+      if (deletedIdSet.has(targetId)) {
+        return jsonNoStore({ success: false, error: 'Cashbook was permanently deleted and cannot be archived.' }, 404);
+      }
       const targetBook = bookMap.get(targetId);
       if (!targetBook) {
         return jsonNoStore({ success: false, error: 'Cashbook not found' }, 404);
+      }
+      if (String(targetBook.status || '').toUpperCase() === 'ARCHIVED') {
+        return jsonNoStore({
+          success: true,
+          archived: true,
+          message: `"${targetBook.name}" is already archived.`,
+          data: targetBook,
+        });
       }
 
       try {
@@ -709,7 +722,7 @@ export async function POST(request: Request) {
       } catch {}
 
       const updatedList = [...cloudBooks];
-      const idx = updatedList.findIndex((b: any) => String(b.id) === String(targetId));
+      const idx = updatedList.findIndex((b: any) => String(b.id) === targetId);
       const archivedRecord = {
         ...targetBook,
         status: 'ARCHIVED',
@@ -730,37 +743,75 @@ export async function POST(request: Request) {
 
       return jsonNoStore({
         success: true,
-        message: `"${targetBook.name}" archived safely. Historical vouchers and reports remain preserved.`,
+        archived: true,
+        message: `"${targetBook.name}" archived safely. Opening balance, transactions, vouchers, and financial reports remain preserved.`,
         data: archivedRecord,
       });
     }
 
-    // 3. RESTORE ARCHIVED CASHBOOK (WITH PASSWORD VERIFICATION)
+    // 3. RESTORE ARCHIVED CASHBOOK (REVERSES ARCHIVE WITHOUT DUPLICATING TRANSACTIONS)
     if (action === 'RESTORE_BOOK') {
-      const targetId = body.cashBookId || body.id;
-      const adminPassword = body.adminPassword || '';
+      const targetId = String(body.cashBookId || body.id || '').trim();
       if (!targetId) {
         return jsonNoStore({ success: false, error: 'Cashbook ID is required' }, 400);
       }
-      if (adminPassword) {
-        const passwordOk = await verifyAuthorizedAdminPassword(auth.user.email, adminPassword);
-        if (!passwordOk) {
-          return jsonNoStore({ success: false, error: 'Incorrect Admin Password. Restore unauthorized.' }, 403);
-        }
-      }
-      const deletedIds = await readCloudSetting<string[]>(SETTING_KEYS.CASHBOOK_DELETED_IDS, []);
-      if (deletedIds.includes(String(targetId))) {
+
+      const [cloudBooks, deletedIds] = await Promise.all([
+        readCloudSetting<any[]>(SETTING_KEYS.CUSTOM_CASH_BOOKS, []),
+        readCloudSetting<string[]>(SETTING_KEYS.CASHBOOK_DELETED_IDS, []),
+      ]);
+
+      if ((Array.isArray(deletedIds) ? deletedIds : []).map((d) => String(d).trim()).includes(targetId)) {
         return jsonNoStore({ success: false, error: 'Permanently deleted empty Cashbooks cannot be restored.' }, 400);
       }
+
+      const targetCloud = (Array.isArray(cloudBooks) ? cloudBooks : []).find(
+        (b: any) => String(b?.id || '').trim() === targetId
+      );
+      if (targetCloud && String(targetCloud.status || '').toUpperCase() === 'DELETED') {
+        return jsonNoStore({ success: false, error: 'Permanently deleted empty Cashbooks cannot be restored.' }, 400);
+      }
+
       try {
         await prisma.cashBook.update({ where: { id: targetId }, data: { status: 'ACTIVE' } });
       } catch {}
-      const cloudBooks = await readCloudSetting<any[]>(SETTING_KEYS.CUSTOM_CASH_BOOKS, []);
-      const nextBooks = cloudBooks.map((b: any) => (b.id === targetId ? { ...b, status: 'ACTIVE' } : b));
-      await writeCloudSetting(SETTING_KEYS.CUSTOM_CASH_BOOKS, nextBooks);
+
+      const updatedAt = new Date().toISOString();
+      const idx = (Array.isArray(cloudBooks) ? cloudBooks : []).findIndex(
+        (b: any) => String(b?.id || '').trim() === targetId
+      );
+      const nextBooks = [...(Array.isArray(cloudBooks) ? cloudBooks : [])];
+      if (idx >= 0) {
+        nextBooks[idx] = {
+          ...nextBooks[idx],
+          status: 'ACTIVE',
+          restoredAt: updatedAt,
+          restoredBy: auth.user.email,
+        };
+      } else {
+        const defaultBook = DEFAULT_CASH_BOOKS.find((d) => String(d.id) === targetId);
+        if (!defaultBook) {
+          return jsonNoStore({ success: false, error: 'Archived Cashbook not found.' }, 404);
+        }
+        nextBooks.push({
+          ...defaultBook,
+          status: 'ACTIVE',
+          restoredAt: updatedAt,
+          restoredBy: auth.user.email,
+        });
+      }
+
+      const saved = await writeCloudSetting(SETTING_KEYS.CUSTOM_CASH_BOOKS, nextBooks);
+      if (!saved.success) {
+        return jsonNoStore({ success: false, error: saved.error || 'Failed to restore Cashbook' }, 500);
+      }
       updateCentralRecord('cashBooks', targetId, { status: 'ACTIVE' });
 
-      return jsonNoStore({ success: true, message: 'Cashbook restored to active list.', data: { id: targetId, status: 'ACTIVE' } });
+      return jsonNoStore({
+        success: true,
+        message: 'Cashbook restored cleanly with all historical vouchers & balances intact.',
+        data: { id: targetId, status: 'ACTIVE' },
+      });
     }
 
     // 4. ADD CUSTOM CATEGORY OR PAYMENT MODE (Part 14 / Page 14)
@@ -868,7 +919,13 @@ export async function POST(request: Request) {
       return jsonNoStore({ success: false, error: 'Valid amount greater than 0 is required' }, 400);
     }
 
-    const { bookMap, allMergedTxs } = await getMergedBooksAndTxs();
+    const { bookMap, allMergedTxs, deletedIdSet } = await getMergedBooksAndTxs();
+    if (activeCashbookLocks.has(String(cashBookId)) || (targetCashBookId && activeCashbookLocks.has(String(targetCashBookId)))) {
+      return jsonNoStore({ success: false, error: 'Selected Cashbook is currently being deleted or archived. Please refresh and try again.' }, 409);
+    }
+    if (deletedIdSet.has(String(cashBookId))) {
+      return jsonNoStore({ success: false, error: 'Selected Cashbook was permanently deleted.' }, 404);
+    }
     const sourceBook = bookMap.get(cashBookId);
     if (!sourceBook) {
       return jsonNoStore({ success: false, error: 'Selected Cashbook does not exist or was deleted.' }, 404);
@@ -879,7 +936,7 @@ export async function POST(request: Request) {
 
     if (targetAccountType === 'CASH_BOOK_TRANSFER') {
       const destBook = targetCashBookId ? bookMap.get(targetCashBookId) : null;
-      if (!targetCashBookId || targetCashBookId === cashBookId || !destBook) {
+      if (!targetCashBookId || targetCashBookId === cashBookId || !destBook || deletedIdSet.has(String(targetCashBookId))) {
         return jsonNoStore({ success: false, error: 'Please select a valid active destination Cashbook for transfer.' }, 400);
       }
       if (String(destBook.status || '').toUpperCase() === 'ARCHIVED') {
@@ -1307,18 +1364,26 @@ export async function DELETE(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
     const txId = searchParams.get('txId') || searchParams.get('id');
-    const cashBookId = searchParams.get('cashBookId');
+    const cashBookId = (searchParams.get('cashBookId') || '').trim();
     const mode = searchParams.get('mode') || 'delete'; // 'delete' (empty) | 'archive' (has transactions)
 
-    let adminPassword = request.headers.get('x-admin-password') || searchParams.get('adminPassword') || '';
-    if (!adminPassword) {
+    // Never accept deletion password via URL query string (prevents URL/access-log leakage)
+    let deletionPassword =
+      request.headers.get('x-safe-delete-password') ||
+      request.headers.get('x-admin-password') ||
+      '';
+    if (!deletionPassword) {
       try {
         const parsedBody = await request.clone().json();
-        adminPassword = parsedBody?.adminPassword || '';
+        deletionPassword =
+          parsedBody?.deletionPassword ||
+          parsedBody?.safeDeletePassword ||
+          parsedBody?.adminPassword ||
+          '';
       } catch {}
     }
 
-    // Deleting an entire book requires allow_delete permission; deleting a single tx or archiving requires cash_books
+    // Permanent deletion of an entire Cashbook strictly requires 'allow_delete' permission
     const requiredPerm = cashBookId && !txId && mode !== 'archive' ? 'allow_delete' : 'cash_books';
     const auth = await validateAdminPermission(request, requiredPerm);
     if (auth.errorResponse) return auth.errorResponse;
@@ -1391,94 +1456,150 @@ export async function DELETE(request: Request) {
     }
 
     if (cashBookId) {
-      // Mandatory Server-Side Admin Password Verification!
-      const passValid = await verifyAuthorizedAdminPassword(auth.user.email, adminPassword);
-      if (!passValid) {
+      if (activeCashbookLocks.has(cashBookId)) {
         return jsonNoStore(
-          { success: false, error: 'Incorrect Admin Password. Cashbook deletion unauthorized.' },
-          403
-        );
-      }
-
-      const { bookMap, cloudBooks, allMergedTxs, deletedIdSet } = await getMergedBooksAndTxs();
-      const targetBook = bookMap.get(cashBookId);
-      if (!targetBook) {
-        return jsonNoStore({ success: false, error: 'Cashbook not found or already deleted.' }, 404);
-      }
-
-      const bookTxs = allMergedTxs.filter((t) => String(t.cashBookId) === String(cashBookId));
-      let prismaCount = 0;
-      try {
-        prismaCount = await prisma.cashBookTransaction.count({ where: { cashBookId } });
-      } catch {}
-      const totalTxs = Math.max(prismaCount, bookTxs.length);
-
-      if (totalTxs > 0 && mode !== 'archive') {
-        return jsonNoStore(
-          {
-            success: false,
-            hasTransactions: true,
-            transactionCount: totalTxs,
-            error: `Cannot permanently delete "${targetBook.name}" because it contains ${totalTxs} historical transaction(s). Use Archive Cashbook to remove it from the active list while preserving full financial audit history.`,
-          },
+          { success: false, error: 'Cashbook deletion or archival is already in progress. Please wait.' },
           409
         );
       }
 
-      const cleanBooks = [...cloudBooks];
-      const idx = cleanBooks.findIndex((b: any) => String(b.id) === String(cashBookId));
-
-      if (totalTxs > 0 || mode === 'archive') {
-        const archivedEntry = {
-          ...targetBook,
-          status: 'ARCHIVED',
-          archivedAt: new Date().toISOString(),
-          archivedBy: auth.user.email,
-        };
-        delete archivedEntry.transactions;
-        if (idx >= 0) cleanBooks[idx] = { ...cleanBooks[idx], ...archivedEntry };
-        else cleanBooks.push(archivedEntry);
-        const saveRes = await writeCloudSetting(SETTING_KEYS.CUSTOM_CASH_BOOKS, cleanBooks);
-        if (!saveRes.success) {
-          return jsonNoStore({ success: false, error: saveRes.error || 'Failed to archive Cashbook' }, 500);
+      activeCashbookLocks.add(cashBookId);
+      try {
+        // Explicit Archive mode via DELETE ?mode=archive (never deletes data)
+        if (mode === 'archive') {
+          const { bookMap, cloudBooks, deletedIdSet } = await getMergedBooksAndTxs();
+          if (deletedIdSet.has(cashBookId)) {
+            return jsonNoStore({ success: false, error: 'Cashbook was already deleted.' }, 404);
+          }
+          const targetBook = bookMap.get(cashBookId);
+          if (!targetBook) {
+            return jsonNoStore({ success: false, error: 'Cashbook not found.' }, 404);
+          }
+          const cleanBooks = [...cloudBooks];
+          const idx = cleanBooks.findIndex((b: any) => String(b.id) === cashBookId);
+          const archivedEntry = {
+            ...targetBook,
+            status: 'ARCHIVED',
+            archivedAt: new Date().toISOString(),
+            archivedBy: auth.user.email,
+          };
+          delete archivedEntry.transactions;
+          if (idx >= 0) cleanBooks[idx] = { ...cleanBooks[idx], ...archivedEntry };
+          else cleanBooks.push(archivedEntry);
+          const saveRes = await writeCloudSetting(SETTING_KEYS.CUSTOM_CASH_BOOKS, cleanBooks);
+          if (!saveRes.success) {
+            return jsonNoStore({ success: false, error: saveRes.error || 'Failed to archive Cashbook' }, 500);
+          }
+          try { await prisma.cashBook.update({ where: { id: cashBookId }, data: { status: 'ARCHIVED' } }); } catch {}
+          updateCentralRecord('cashBooks', cashBookId, { status: 'ARCHIVED' });
+          return jsonNoStore({
+            success: true,
+            archived: true,
+            message: `"${targetBook.name}" archived safely and removed from active Cashbooks.`,
+          });
         }
-        try { await prisma.cashBook.update({ where: { id: cashBookId }, data: { status: 'ARCHIVED' } }); } catch {}
-        updateCentralRecord('cashBooks', cashBookId, { status: 'ARCHIVED' });
+
+        // Permanent deletion workflow: recheck server permissions, password, transactions, and dependencies immediately before delete
+        const [mergedState, prismaCount, drvLedger, vehAcc, chMeta, invoices] = await Promise.all([
+          getMergedBooksAndTxs(),
+          prisma.cashBookTransaction.count({ where: { cashBookId } }).catch(() => 0),
+          readCloudSetting<any[]>(SETTING_KEYS.DRIVER_LEDGER, []),
+          readCloudSetting<Record<string, any>>(SETTING_KEYS.VEHICLE_ACCOUNTING, {}),
+          readCloudSetting<Record<string, any>>(SETTING_KEYS.CHALLAN_META, {}),
+          readCloudSetting<any[]>(SETTING_KEYS.INVOICES, []),
+        ]);
+
+        const { bookMap, cloudBooks, allMergedTxs, deletedIdSet } = mergedState;
+        const targetBook = bookMap.get(cashBookId);
+        const dependencies = inspectCashbookDependencies(cashBookId, {
+          cloudTxs: allMergedTxs,
+          prismaCount,
+          driverLedger: drvLedger,
+          vehicleAccounting: vehAcc,
+          challanMeta: chMeta,
+          invoices,
+        });
+
+        const evaluation = evaluateCashbookPermanentDelete({
+          hasDeletePermission: hasPermission(auth.user, 'allow_delete'),
+          submittedPassword: deletionPassword,
+          bookExists: Boolean(targetBook),
+          isAlreadyDeleted: deletedIdSet.has(cashBookId),
+          isLocked: false,
+          dependencies,
+          bookName: targetBook?.name,
+        });
+
+        if (!evaluation.allowed) {
+          return jsonNoStore(
+            {
+              success: false,
+              hasTransactions: evaluation.hasTransactions,
+              transactionCount: evaluation.transactionCount,
+              error: evaluation.error,
+            },
+            evaluation.status
+          );
+        }
+
+        // Final immediate emptiness recheck right before persisting permanent tombstone (guards against concurrent writes)
+        const [recheckState, recheckPrismaCount] = await Promise.all([
+          getMergedBooksAndTxs(),
+          prisma.cashBookTransaction.count({ where: { cashBookId } }).catch(() => 0),
+        ]);
+        const recheckDeps = inspectCashbookDependencies(cashBookId, {
+          cloudTxs: recheckState.allMergedTxs,
+          prismaCount: recheckPrismaCount,
+        });
+        if (recheckDeps.totalDependencies > 0) {
+          return jsonNoStore(
+            {
+              success: false,
+              hasTransactions: true,
+              transactionCount: recheckDeps.totalDependencies,
+              error: `Permanent deletion aborted: ${recheckDeps.totalDependencies} transaction(s) detected immediately before deletion.`,
+            },
+            409
+          );
+        }
+
+        // EMPTY CASHBOOK -> PERMANENT TOMBSTONE SO IT NEVER REAPPEARS!
+        const nextDeletedIds = Array.from(new Set([...Array.from(recheckState.deletedIdSet), cashBookId]));
+        const delIdsRes = await writeCloudSetting(SETTING_KEYS.CASHBOOK_DELETED_IDS, nextDeletedIds);
+        if (!delIdsRes.success) {
+          return jsonNoStore({ success: false, error: delIdsRes.error || 'Failed to record deletion in database.' }, 500);
+        }
+
+        const cleanBooks = [...recheckState.cloudBooks];
+        const idx = cleanBooks.findIndex((b: any) => String(b.id) === cashBookId);
+        const deletedEntry = {
+          ...targetBook,
+          status: 'DELETED',
+          deletedAt: new Date().toISOString(),
+          deletedBy: auth.user.email,
+        };
+        delete deletedEntry.transactions;
+        if (idx >= 0) cleanBooks[idx] = { ...cleanBooks[idx], ...deletedEntry };
+        else cleanBooks.push(deletedEntry);
+        await writeCloudSetting(SETTING_KEYS.CUSTOM_CASH_BOOKS, cleanBooks);
+
+        try {
+          await prisma.cashBook.delete({ where: { id: cashBookId } });
+        } catch {
+          try {
+            await prisma.cashBook.update({ where: { id: cashBookId }, data: { status: 'DELETED' } });
+          } catch {}
+        }
+        deleteCentralRecord('cashBooks', cashBookId);
+
         return jsonNoStore({
           success: true,
-          archived: true,
-          message: `"${targetBook.name}" archived safely and removed from active Cashbooks.`,
+          deleted: true,
+          message: `"${targetBook.name}" permanently deleted and verified from cloud database.`,
         });
+      } finally {
+        activeCashbookLocks.delete(cashBookId);
       }
-
-      // EMPTY CASHBOOK -> PERMANENT TOMBSTONE SO IT NEVER REAPPEARS!
-      const nextDeletedIds = Array.from(new Set([...Array.from(deletedIdSet), String(cashBookId)]));
-      const delIdsRes = await writeCloudSetting(SETTING_KEYS.CASHBOOK_DELETED_IDS, nextDeletedIds);
-      if (!delIdsRes.success) {
-        return jsonNoStore({ success: false, error: delIdsRes.error || 'Failed to record deletion in database.' }, 500);
-      }
-
-      const deletedEntry = {
-        ...targetBook,
-        status: 'DELETED',
-        deletedAt: new Date().toISOString(),
-        deletedBy: auth.user.email,
-      };
-      delete deletedEntry.transactions;
-      if (idx >= 0) cleanBooks[idx] = { ...cleanBooks[idx], ...deletedEntry };
-      else cleanBooks.push(deletedEntry);
-      await writeCloudSetting(SETTING_KEYS.CUSTOM_CASH_BOOKS, cleanBooks);
-
-      try { await prisma.cashBook.delete({ where: { id: cashBookId } }); } catch {
-        try { await prisma.cashBook.update({ where: { id: cashBookId }, data: { status: 'DELETED' } }); } catch {}
-      }
-      deleteCentralRecord('cashBooks', cashBookId);
-
-      return jsonNoStore({
-        success: true,
-        deleted: true,
-        message: `"${targetBook.name}" permanently deleted and verified from cloud database.`,
-      });
     }
 
     return jsonNoStore({ success: false, error: 'Missing txId or cashBookId' }, 400);
